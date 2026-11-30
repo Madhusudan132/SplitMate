@@ -77,15 +77,15 @@ def prepare_image(image_file, max_dimension=4000):
 
 def create_variants(rgb_image):
     gray = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2GRAY)
-    yield "grayscale", gray
     enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
-    yield "enhanced", enhanced
     blurred = cv2.GaussianBlur(enhanced, (3, 3), 0)
     adaptive = cv2.adaptiveThreshold(
         blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY, 31, 11,
     )
     yield "adaptive", adaptive
+    yield "grayscale", gray
+    yield "enhanced", enhanced
     _, otsu = cv2.threshold(enhanced, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     yield "otsu", otsu
 
@@ -586,6 +586,26 @@ def collect_price_candidates(
 ADJUSTMENTS = ("cgst", "sgst", "igst", "service_charge", "discount")
 
 
+def relevant_confidence(parsed, lines):
+    # Require a distinct matching row for each item; ignore header/footer.
+    remaining = list(lines)
+    row_scores, numeric_scores = [], []
+    for item in parsed["items"]:
+        name = normalize_name(item.get("name", ""))
+        matches = [line for line in remaining if name and name in normalize_name(line["text"])]
+        if not matches:
+            return 0.0, 0.0
+        line = matches[0]
+        remaining.remove(line)
+        words = [w for w in line["words"] if w["confidence"] >= 0 and re.search(r"[A-Za-z0-9]", w["text"])]
+        numbers = [w["confidence"] for w in words if NUMBER_RE.search(w["text"])]
+        if not words or not numbers:
+            return 0.0, 0.0
+        row_scores.append(sum(w["confidence"] for w in words) / len(words))
+        numeric_scores.extend(numbers)
+    return round(min(row_scores, default=0), 2), round(min(numeric_scores, default=0), 2)
+
+
 def strong_result_reasons(result):
     parsed = result["parsed"]
     validation = result["validation"]
@@ -600,8 +620,10 @@ def strong_result_reasons(result):
     expected = to_decimal(validation.get("expected_amount"))
     if expected is None or expected <= 0:
         reasons.append("no positive expected amount")
-    if result["confidence"] < 85:
-        reasons.append("confidence below 85")
+    if result["item_confidence"] < 85:
+        reasons.append("item row confidence below 85")
+    if result["numeric_confidence"] < 80:
+        reasons.append("numeric confidence below 80")
     for item in parsed["items"]:
         price = to_decimal(item.get("total_price"))
         if price is None or price <= 0 or item.get("needs_review"):
@@ -649,16 +671,18 @@ def run_passes(rgb_image, results, fast_mode, max_passes=8):
             parsed = parse_receipt(raw_text)
             validation = validate_receipt(parsed["items"], parsed["summary"])
             confidence = get_confidence(data)
+            item_confidence, numeric_confidence = relevant_confidence(parsed, lines)
             score = score_result(parsed, validation, confidence)
             result = {
                 "variant": variant_name, "psm": psm,
                 "raw_text": raw_text, "lines": lines, "image": image,
                 "parsed": parsed, "validation": validation,
                 "confidence": confidence, "score": score,
+                "item_confidence": item_confidence, "numeric_confidence": numeric_confidence,
             }
             results.append(result)
             print(f"SplitMate OCR {variant_name}/{psm}: "
-                  f"{perf_counter() - pass_started:.2f}s", flush=True)
+                  f"{perf_counter() - pass_started:.2f}s | overall={confidence} | items={item_confidence} | numeric_min={numeric_confidence} | validation={validation.get('ready_to_split')}", flush=True)
         # Require two strong readings agreeing on all parsed fields.
         first, second = results[-2:]
         if (fast_mode and is_strong_result(first) and is_strong_result(second)
@@ -676,9 +700,9 @@ def read_receipt(image_file):
     started = perf_counter()
     fast_mode = os.getenv("OCR_FAST_MODE", "1") == "1"
     try:
-        max_dimension = max(1200, min(4000, int(os.getenv("OCR_MAX_DIMENSION", "2500"))))
+        max_dimension = max(1200, min(4000, int(os.getenv("OCR_MAX_DIMENSION", "2000"))))
     except ValueError:
-        max_dimension = 2500
+        max_dimension = 2000
     # Preserve original resolution for exhaustive mode and fallback.
     original = prepare_image(image_file, 4000)
     rgb_image = original
@@ -759,6 +783,8 @@ def read_receipt(image_file):
             "variant": best["variant"],
             "psm": best["psm"],
             "confidence": best["confidence"],
+            "item_confidence": best["item_confidence"],
+            "numeric_confidence": best["numeric_confidence"],
             "passes_tested": len(results),
             "reconstruction": "position_based",
             "item_count": len(items),
