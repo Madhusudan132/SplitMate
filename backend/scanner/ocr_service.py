@@ -45,7 +45,7 @@ TABLE_HEADER_RE = re.compile(
 )
 
 
-def prepare_image(image_file):
+def prepare_image(image_file, max_dimension=4000):
     image = Image.open(BytesIO(image_file.read()))
     image = ImageOps.exif_transpose(image)
     image = image.convert("RGB")
@@ -61,8 +61,8 @@ def prepare_image(image_file):
             Image.Resampling.LANCZOS,
         )
 
-    if max(image.size) > 4000:
-        scale = 4000 / max(image.size)
+    if max(image.size) > max_dimension:
+        scale = max_dimension / max(image.size)
 
         image = image.resize(
             (
@@ -76,46 +76,18 @@ def prepare_image(image_file):
 
 
 def create_variants(rgb_image):
-    gray = cv2.cvtColor(
-        rgb_image,
-        cv2.COLOR_RGB2GRAY,
-    )
-
-    clahe = cv2.createCLAHE(
-        clipLimit=2.0,
-        tileGridSize=(8, 8),
-    )
-
-    enhanced = clahe.apply(gray)
-
-    blurred = cv2.GaussianBlur(
-        enhanced,
-        (3, 3),
-        0,
-    )
-
+    gray = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2GRAY)
+    yield "grayscale", gray
+    enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    yield "enhanced", enhanced
+    blurred = cv2.GaussianBlur(enhanced, (3, 3), 0)
     adaptive = cv2.adaptiveThreshold(
-        blurred,
-        255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY,
-        31,
-        11,
+        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY, 31, 11,
     )
-
-    _, otsu = cv2.threshold(
-        enhanced,
-        0,
-        255,
-        cv2.THRESH_BINARY + cv2.THRESH_OTSU,
-    )
-
-    return {
-        "grayscale": gray,
-        "enhanced": enhanced,
-        "adaptive": adaptive,
-        "otsu": otsu,
-    }
+    yield "adaptive", adaptive
+    _, otsu = cv2.threshold(enhanced, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    yield "otsu", otsu
 
 
 def extract_words(data):
@@ -611,34 +583,62 @@ def collect_price_candidates(
     return candidates
 
 
-def is_strong_result(result):
-    """Conservative heuristic; matching totals do not prove accuracy."""
+ADJUSTMENTS = ("cgst", "sgst", "igst", "service_charge", "discount")
+
+
+def strong_result_reasons(result):
     parsed = result["parsed"]
     validation = result["validation"]
-    items = parsed["items"]
-    subtotal = to_decimal(parsed["summary"].get("subtotal"))
-    return (
-        bool(items)
-        and subtotal is not None and subtotal > 0
-        and validation.get("subtotal_matches") is True
-        and not validation.get("missing_price_indices")
-        and result["confidence"] >= 90
-        and all(not item.get("needs_review")
-                and to_decimal(item.get("total_price")) is not None
-                and to_decimal(item.get("total_price")) > 0
-                for item in items)
-    )
+    summary = parsed["summary"]
+    reasons = []
+    if not parsed["items"]:
+        reasons.append("no items")
+    if validation.get("ready_to_split") is not True:
+        reasons.append("validator requires review")
+    if validation.get("subtotal_matches") is not True:
+        reasons.append("amount mismatch or unavailable")
+    expected = to_decimal(validation.get("expected_amount"))
+    if expected is None or expected <= 0:
+        reasons.append("no positive expected amount")
+    if result["confidence"] < 85:
+        reasons.append("confidence below 85")
+    for item in parsed["items"]:
+        price = to_decimal(item.get("total_price"))
+        if price is None or price <= 0 or item.get("needs_review"):
+            reasons.append("uncertain item")
+            break
+    subtotal = to_decimal(summary.get("subtotal"))
+    total = to_decimal(summary.get("total"))
+    if subtotal is not None and total is not None:
+        calculated = subtotal
+        for key in ADJUSTMENTS:
+            if key in summary:
+                value = to_decimal(summary[key])
+                if value is None or value < 0:
+                    reasons.append("invalid adjustment")
+                    break
+                calculated += -value if key == "discount" else value
+        if abs(calculated - total) > Decimal("0.01"):
+            reasons.append("grand total inconsistent")
+    return reasons
 
 
-def read_receipt(image_file):
-    started = perf_counter()
-    rgb_image = prepare_image(image_file)
-    variants = create_variants(rgb_image)
-    results = []
-    # Set OCR_FAST_MODE=0 to restore exhaustive OCR and price checks.
-    fast_mode = os.getenv("OCR_FAST_MODE", "1") == "1"
+def is_strong_result(result):
+    return not strong_result_reasons(result)
 
-    for variant_name, image in variants.items():
+
+def receipt_signature(parsed):
+    items = tuple((normalize_name(item.get("name", "")),
+                   item.get("quantity"), to_decimal(item.get("total_price")),
+                   to_decimal(item.get("unit_price")))
+                  for item in parsed["items"])
+    summary = tuple((key, to_decimal(parsed["summary"].get(key)))
+                    for key in ("subtotal", "total", *ADJUSTMENTS))
+    return items, summary
+
+
+def run_passes(rgb_image, results, fast_mode, max_passes=8):
+    for variant_name, image in create_variants(rgb_image):
         for psm in (4, 6):
             pass_started = perf_counter()
             data = pytesseract.image_to_data(
@@ -662,11 +662,46 @@ def read_receipt(image_file):
         # Require two strong readings agreeing on all parsed fields.
         first, second = results[-2:]
         if (fast_mode and is_strong_result(first) and is_strong_result(second)
-                and first["parsed"] == second["parsed"]):
+                and receipt_signature(first["parsed"]) == receipt_signature(second["parsed"])):
+            print("SplitMate OCR early exit: matching validated readings", flush=True)
+            return True
+
+        print(f"SplitMate OCR continue: {strong_result_reasons(first)} / {strong_result_reasons(second)}; agreement={receipt_signature(first['parsed']) == receipt_signature(second['parsed'])}", flush=True)
+        if len(results) >= max_passes:
             break
+    return False
+
+
+def read_receipt(image_file):
+    started = perf_counter()
+    fast_mode = os.getenv("OCR_FAST_MODE", "1") == "1"
+    try:
+        max_dimension = max(1200, min(4000, int(os.getenv("OCR_MAX_DIMENSION", "2500"))))
+    except ValueError:
+        max_dimension = 2500
+    # Preserve original resolution for exhaustive mode and fallback.
+    original = prepare_image(image_file, 4000)
+    rgb_image = original
+    if fast_mode and max(original.shape[:2]) > max_dimension:
+        scale = max_dimension / max(original.shape[:2])
+        rgb_image = cv2.resize(original, (max(1, round(original.shape[1] * scale)),
+                                         max(1, round(original.shape[0] * scale))),
+                               interpolation=cv2.INTER_AREA)
+    results = []
+
+    accepted = run_passes(rgb_image, results, fast_mode,
+                          max_passes=2 if rgb_image is not original else 8)
+    if fast_mode and not accepted and rgb_image is not original:
+        print("SplitMate OCR: full-resolution fallback", flush=True)
+        fallback = []
+        run_passes(original, fallback, False)
+        results.extend(fallback)
+        selection = fallback
+    else:
+        selection = results[-2:] if accepted else results
 
     best = max(
-        results,
+        selection,
         key=lambda result: result["score"],
     )
 
@@ -679,7 +714,7 @@ def read_receipt(image_file):
         best["image"],
         best["lines"],
         items,
-        force=not fast_mode or not is_strong_result(best),
+        force=not fast_mode or not accepted or not is_strong_result(best),
     )
 
     # Compare numeric alternatives with the
