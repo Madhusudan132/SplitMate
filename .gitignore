@@ -44,3 +44,6 @@ frontend.zip
 
 # Django collected static files
 backend/staticfiles/
+
+# Local development backups
+frontend/receiptParser.backup.js

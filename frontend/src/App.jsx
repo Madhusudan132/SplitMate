@@ -3,6 +3,8 @@ import { useEffect, useState } from "react";
 import { Routes, Route } from "react-router-dom";
 
 import Navbar from "./components/Navbar";
+import PWAControls from "./components/PWAControls";
+
 import Home from "./pages/Home";
 import ScanBill from "./pages/ScanBill";
 import SplitBill from "./pages/SplitBill";
@@ -46,6 +48,11 @@ function App() {
       />
 
       <main className="container">
+
+        {/* PWA INSTALLATION AND NOTIFICATIONS */}
+        <PWAControls />
+
+        {/* APPLICATION ROUTES */}
         <Routes>
           <Route
             path="/"

@@ -1,4 +1,3 @@
-
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -17,6 +16,7 @@ import {
 } from "lucide-react";
 
 import BillProgress from "../components/BillProgress";
+import { scanReceiptOffline } from "../services/offlineOCR.js";
 
 const API_URL = `${
   import.meta.env.VITE_API_URL ||
@@ -25,7 +25,11 @@ const API_URL = `${
 
 const STORAGE_KEY = "splitmate_reviewed_receipt";
 
+const OFFLINE_MESSAGE =
+  "You're offline. Receipt scanning will use the on-device OCR engine.";
+
 const CHARGES = [
+  { key: "gst", label: "GST (combined)" },
   { key: "cgst", label: "CGST" },
   { key: "sgst", label: "SGST" },
   { key: "igst", label: "IGST" },
@@ -35,6 +39,7 @@ const CHARGES = [
 ];
 
 const emptyCharges = {
+  gst: "0.00",
   cgst: "0.00",
   sgst: "0.00",
   igst: "0.00",
@@ -114,7 +119,11 @@ function getInitialCharges(summary = {}) {
   const result = { ...emptyCharges };
 
   for (const { key } of CHARGES) {
-    const value = summary[key];
+    const sourceKey = key === "round_off" ? "rounding_adjustment" : key;
+    const value = summary[sourceKey] ?? summary[key];
+    if (value == null && (summary[`${sourceKey}_needs_review`] || summary[`${key}_needs_review`])) {
+      result[key] = "";
+    }
 
     if (value !== null && value !== undefined) {
       result[key] = String(value);
@@ -135,6 +144,25 @@ export default function ScanBill() {
 
   const [error, setError] = useState("");
   const [scanning, setScanning] = useState(false);
+  const [online, setOnline] = useState(() => navigator.onLine);
+  const [scanProgress, setScanProgress] = useState(0);
+  const [scanMessage, setScanMessage] = useState("");
+  const [scanSource, setScanSource] = useState("");
+
+  const scanDisabled = !file || scanning;
+  useEffect(() => {
+    const syncConnection = () => {
+      setOnline(navigator.onLine);
+      setError((current) => current === OFFLINE_MESSAGE ? "" : current);
+    };
+    window.addEventListener("online", syncConnection);
+    window.addEventListener("offline", syncConnection);
+    syncConnection();
+    return () => {
+      window.removeEventListener("online", syncConnection);
+      window.removeEventListener("offline", syncConnection);
+    };
+  }, []);
 
   const [scanResult, setScanResult] = useState(null);
   const [reviewItems, setReviewItems] = useState([]);
@@ -210,7 +238,8 @@ export default function ScanBill() {
     resetReview();
   }
 
-  // Send receipt image to Django OCR.
+
+  // Scan receipt using online or offline OCR.
   async function scanReceipt() {
     if (!file || scanning) {
       if (!file) {
@@ -221,28 +250,102 @@ export default function ScanBill() {
 
     setScanning(true);
     setError("");
+    setScanProgress(0);
+    setScanMessage("Preparing receipt...");
+    setScanSource("");
     resetReview();
 
-    const formData = new FormData();
-    formData.append("image", file);
+    // Run local OCR with progress updates.
+    async function runOfflineOCR() {
+      setScanSource("offline");
+      setScanProgress(0);
+      setScanMessage("Starting on-device OCR...");
+
+      return await scanReceiptOffline(file, {
+        onProgress: ({ progress, message }) => {
+          setScanProgress(progress);
+          setScanMessage(message);
+        },
+      });
+    }
 
     try {
-      const response = await fetch(API_URL, {
-        method: "POST",
-        body: formData,
-      });
+      let data;
 
-      const data = await response.json();
+      if (!navigator.onLine) {
+        // Direct offline scanning.
+        setOnline(false);
+        data = await runOfflineOCR();
+      } else {
+        // Try Django OCR first.
+        setScanSource("online");
+        setScanMessage("Scanning with online OCR...");
 
-      if (!response.ok || data.success === false) {
+        const formData = new FormData();
+        formData.append("image", file);
+
+        const controller = new AbortController();
+
+        const timeout = setTimeout(() => {
+          controller.abort();
+        }, 60000);
+
+        try {
+          const response = await fetch(API_URL, {
+            method: "POST",
+            body: formData,
+            signal: controller.signal,
+          });
+
+          const contentType =
+            response.headers.get("content-type") || "";
+
+          if (!contentType.includes("application/json")) {
+            throw new Error(
+              "The scan server returned an unexpected response."
+            );
+          }
+
+          data = await response.json();
+
+          if (!response.ok || data.success === false) {
+            throw new Error(
+              data.error ||
+              data.message ||
+              "Online receipt scanning failed."
+            );
+          }
+
+          setScanProgress(100);
+
+        } catch (onlineError) {
+          console.warn(
+            "Online OCR failed. Switching to local OCR:",
+            onlineError
+          );
+
+          setScanMessage(
+            "Online OCR unavailable. Switching to offline OCR..."
+          );
+
+          clearTimeout(timeout);
+          data = await runOfflineOCR();
+
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+
+      if (!data || data.success === false) {
         throw new Error(
-          data.error ||
-          data.message ||
-          "Failed to scan the receipt."
+          data?.error || "Unable to scan receipt."
         );
       }
 
-      setScanResult(data);
+      // Both OCR engines use the same review workflow.
+
+
+setScanResult(data);
 
       const items = Array.isArray(data.items)
         ? data.items
@@ -255,7 +358,11 @@ export default function ScanBill() {
       setExpectedSubtotal(
         String(
           summary.subtotal ??
-          data.validation?.expected_amount ??
+          (
+            data.validation?.compared_with === "subtotal"
+              ? data.validation.expected_amount
+              : undefined
+          ) ??
           ""
         )
       );
@@ -263,20 +370,33 @@ export default function ScanBill() {
       setCharges(getInitialCharges(summary));
 
       setExpectedTotal(
-        summary.total == null
-          ? ""
-          : String(summary.total)
+        String(
+          summary.amount_payable ??
+          summary.total ??
+          ""
+        )
       );
+
+      setScanProgress(100);
+      setScanMessage("Receipt scan completed.");
+
     } catch (err) {
+      console.error("Receipt scan failed:", err);
+
       setError(
-        err instanceof TypeError
-          ? "Cannot connect to Django. Check the backend."
-          : err.message || "Unable to scan receipt."
+        err instanceof Error
+          ? err.message
+          : "Unable to scan receipt. Please try again."
       );
+
+      setScanProgress(0);
+      setScanMessage("");
+
     } finally {
       setScanning(false);
     }
   }
+
 
   // Edit a detected food item.
   function updateItem(id, field, value) {
@@ -382,7 +502,11 @@ export default function ScanBill() {
     chargePaise
   ).every((value) => value !== null);
 
+  const duplicateTax = (chargePaise.gst ?? 0) > 0 &&
+    [chargePaise.cgst, chargePaise.sgst, chargePaise.igst].some(v => (v ?? 0) > 0);
+
   const taxes =
+    (chargePaise.gst ?? 0) +
     (chargePaise.cgst ?? 0) +
     (chargePaise.sgst ?? 0) +
     (chargePaise.igst ?? 0);
@@ -405,6 +529,7 @@ export default function ScanBill() {
   const totalMatches =
     allItemsValid &&
     chargesValid &&
+    !duplicateTax &&
     printedTotal !== null &&
     calculatedTotal >= 0 &&
     calculatedTotal === printedTotal;
@@ -414,6 +539,18 @@ export default function ScanBill() {
     subtotalMatches &&
     totalMatches &&
     confirmed;
+
+  const corrections = (Array.isArray(scanResult?.validation?.suggested_corrections)
+    ? scanResult.validation.suggested_corrections : []).filter(c =>
+      c.field === (scanResult?.summary?.amount_payable != null ? "amount_payable" : "total") &&
+      toPaise(c.suggested) !== null);
+
+  function acceptCorrection(correction) {
+    if (!allItemsValid || !chargesValid || duplicateTax || !subtotalMatches ||
+        toPaise(correction.suggested) !== calculatedTotal) return;
+    setExpectedTotal(String(correction.suggested));
+    invalidateConfirmation();
+  }
 
   // Store reviewed receipt for SplitBill.jsx.
   function saveReviewedReceipt() {
@@ -435,6 +572,7 @@ export default function ScanBill() {
 
     const reviewedSummary = {
       subtotal: asAmount(foodSubtotal),
+      gst: asAmount(chargePaise.gst),
       cgst: asAmount(chargePaise.cgst),
       sgst: asAmount(chargePaise.sgst),
       igst: asAmount(chargePaise.igst),
@@ -581,7 +719,7 @@ export default function ScanBill() {
           type="button"
           className="scan-button"
           onClick={scanReceipt}
-          disabled={!file || scanning}
+          disabled={scanDisabled}
           style={{
             display: "flex",
             alignItems: "center",
@@ -599,11 +737,11 @@ export default function ScanBill() {
             fontSize: "16px",
             fontWeight: "900",
             cursor:
-              !file || scanning
+              scanDisabled
                 ? "not-allowed"
                 : "pointer",
             opacity:
-              !file || scanning ? 0.55 : 1,
+              scanDisabled ? 0.55 : 1,
           }}
         >
           {scanning ? (
@@ -612,15 +750,45 @@ export default function ScanBill() {
                 size={20}
                 className="scan-spinner"
               />
-              Scanning Receipt...
+              {scanSource === "offline"
+                ? `Scanning Offline... ${scanProgress}%`
+                : "Scanning Receipt..."}
             </>
           ) : (
             <>
               <ScanText size={20} />
-              Scan Receipt
+              {online ? "Scan Receipt" : "Scan Receipt Offline"}
             </>
           )}
         </button>
+
+        {/* OCR SCANNING PROGRESS */}
+        {scanning && (
+          <div role="status" aria-live="polite" style={{
+            maxWidth: "420px", margin: "16px auto", padding: "16px",
+            background: "#FFE1A8", color: "#111111",
+            border: "3px solid #111111", borderRadius: "4px",
+            boxShadow: "4px 4px 0 #111111",
+          }}>
+            <div style={{ display: "flex", justifyContent: "space-between",
+              alignItems: "center", fontWeight: "800", marginBottom: "12px" }}>
+              <span>{scanSource === "offline" ? "Offline OCR" : "Online OCR"}</span>
+              <span>{scanSource === "offline" ? `${scanProgress}%` : "Processing"}</span>
+            </div>
+            {scanSource === "offline" && (
+              <div role="progressbar" aria-label="Offline OCR progress"
+                aria-valuenow={scanProgress} aria-valuemin={0} aria-valuemax={100}
+                style={{ height: "14px", background: "#FFFFFF",
+                  border: "2px solid #111111", overflow: "hidden" }}>
+                <div style={{ width: `${scanProgress}%`, height: "100%",
+                  background: "#FF3385", transition: "width 0.3s ease" }} />
+              </div>
+            )}
+            <p style={{ fontSize: "13px", fontWeight: "600", marginTop: "10px", marginBottom: 0 }}>
+              {scanMessage}
+            </p>
+          </div>
+        )}
 
         {!file && (
           <p
@@ -630,6 +798,13 @@ export default function ScanBill() {
             }}
           >
             Upload a receipt to enable scanning.
+          </p>
+        )}
+
+        {!online && (
+          <p className="review-match" role="status">
+            <CheckCircle2 size={18} />
+            {OFFLINE_MESSAGE}
           </p>
         )}
 
@@ -687,7 +862,9 @@ export default function ScanBill() {
 
             <div className="ocr-success">
               <CheckCircle2 size={18} />
-              Scan Complete
+              {scanResult.source === "offline" || scanSource === "offline"
+                ? "Offline Scan Complete"
+                : "Online Scan Complete"}
             </div>
           </div>
 
@@ -702,7 +879,21 @@ export default function ScanBill() {
             </p>
           </div>
 
-          {/* FOOD ITEMS */}
+          {scanResult.validation?.needs_review && (
+             <div className="review-warning" role="status">
+               <AlertTriangle size={20} />
+               <div>
+                 <strong>Original OCR validation warnings</strong>
+                 <p>{scanResult.validation.message}</p>
+                 {(scanResult.validation.issues || []).map((issue, index) => (
+                   <p key={index}>{issue}</p>
+                 ))}
+                 <p>Check flagged fields against the receipt. Current totals are recalculated below.</p>
+               </div>
+             </div>
+           )}
+
+           {/* FOOD ITEMS */}
           {reviewItems.length > 0 ? (
             <div className="review-items">
 
@@ -923,8 +1114,17 @@ export default function ScanBill() {
               ))}
             </div>
 
-            <p className="review-small-note">
-              Discounts are subtracted.
+            {duplicateTax && (
+               <p className="review-item-alert" role="alert">
+                 Combined GST and component GST are both nonzero. Verify the receipt and remove duplicate tax before continuing.
+               </p>
+             )}
+             {CHARGES.filter(({key}) => scanResult.summary?.[`${key}_needs_review`] ||
+               (key === "round_off" && scanResult.summary?.rounding_adjustment_needs_review)).map(({key,label}) => (
+               <p className="review-item-alert" key={key}><AlertTriangle size={15} /> Verify {label} against the original receipt.</p>
+             ))}
+             <p className="review-small-note">
+               Discounts are subtracted.
               Rounding adjustments may be
               positive or negative. Verify
               unreadable taxes or charges
@@ -966,7 +1166,31 @@ export default function ScanBill() {
               </strong>
             </div>
 
-            {/* PRINTED GRAND TOTAL */}
+            {corrections.map((correction, index) => {
+               const accepted = toPaise(expectedTotal) === toPaise(correction.suggested);
+               const applicable = allItemsValid && chargesValid && !duplicateTax && subtotalMatches &&
+                 toPaise(correction.suggested) === calculatedTotal;
+               return (
+                 <div className="review-warning" key={index}>
+                   <AlertTriangle size={20} />
+                   <div>
+                     <strong>{accepted ? "Suggested amount entered" : "Possible OCR error detected"}</strong>
+                     <p>Original: {money(toPaise(correction.original))}</p>
+                     <p>Suggested: {money(toPaise(correction.suggested))}</p>
+                     <p>{correction.reason}</p>
+                     <button type="button" className="review-add-button"
+                       disabled={accepted || !applicable}
+                       onClick={() => acceptCorrection(correction)}>
+                       {accepted ? "Correction applied" : "Accept correction"}
+                     </button>
+                     {!applicable && <p>Review current items and charges before applying this suggestion.</p>}
+                     <p>You can also edit the printed total manually below.</p>
+                   </div>
+                 </div>
+               );
+             })}
+
+             {/* PRINTED GRAND TOTAL */}
             <label className="review-subtotal-field">
               Printed grand total (₹)
 
@@ -1058,9 +1282,7 @@ export default function ScanBill() {
             )}
 
             <p className="review-small-note">
-              After confirmation, SplitMate
-              will automatically open the
-              Split Bill page.
+              After confirmation, SplitMate will automatically open the Split Bill page.
             </p>
 
           </div>
