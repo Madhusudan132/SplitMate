@@ -1,170 +1,88 @@
-
-# scanner/receipt_validator.py
-
 from decimal import Decimal, InvalidOperation
 
-
-CENT = Decimal("0.01")
-
+CENT = Decimal('0.01')
+ZERO = Decimal('0.00')
 
 def to_amount(value):
     if value is None or isinstance(value, bool):
         return None
-
     try:
-        amount = Decimal(str(value).replace(",", "").strip())
-
-        if not amount.is_finite():
-            return None
-
-        return amount.quantize(CENT)
-
+        n = Decimal(str(value).replace(',', '').strip())
+        return n.quantize(CENT) if n.is_finite() else None
     except (InvalidOperation, TypeError, ValueError):
         return None
 
-
 def money(value):
-    return str(value.quantize(CENT))
-
+    return str(value.quantize(CENT)) if value is not None else None
 
 def validate_receipt(items, summary):
-    detected_total = Decimal("0.00")
-    missing_prices = []
-    review_items = []
-
-    for index, item in enumerate(items):
-        amount = to_amount(item.get("total_price"))
-
-        if amount is None or amount < 0:
-            missing_prices.append(index)
+    detected = ZERO
+    missing, review, issues, suggestions = [], [], [], []
+    for i, item in enumerate(items):
+        price = to_amount(item.get('total_price'))
+        if price is None or price < 0:
+            missing.append(i)
         else:
-            detected_total += amount
-
-        if item.get("needs_review", False):
-            review_items.append(index)
-
-    subtotal = to_amount(summary.get("subtotal"))
-    grand_total = to_amount(summary.get("total"))
-
-    # Calculate printed adjustments only when all
-    # detected adjustment fields contain valid amounts.
-    adjustment_keys = (
-        "cgst", "sgst", "igst",
-        "service_charge", "discount"
-    )
-
-    adjustments = Decimal("0.00")
-    adjustments_valid = True
-
-    for key in adjustment_keys:
-        if key not in summary:
+            detected += price
+        unit = to_amount(item.get('unit_price'))
+        qty = to_amount(item.get('quantity'))
+        if (item.get('needs_review') or qty is None or qty <= 0 or
+            (unit is not None and price is not None and qty is not None and abs(unit * qty - price) > CENT)):
+            review.append(i)
+    subtotal = to_amount(summary.get('subtotal'))
+    total = to_amount(summary.get('total'))
+    payable = to_amount(summary.get('amount_payable'))
+    keys = ('cgst','sgst','igst','gst','service_charge','discount','rounding_adjustment')
+    adjustments = ZERO
+    valid = True
+    for key in keys:
+        if key not in summary and not summary.get(key+'_needs_review'):
             continue
-
-        amount = to_amount(summary[key])
-
-        if amount is None:
-            adjustments_valid = False
-            break
-
-        if key == "discount":
-            adjustments -= amount
-        else:
-            adjustments += amount
-
-    # Find a comparable printed amount.
-    expected = None
-    compared_with = None
-
-    if subtotal is not None:
-        expected = subtotal
-        compared_with = "subtotal"
-
-    elif (
-        grand_total is not None
-        and adjustments_valid
-        and any(key in summary for key in adjustment_keys)
-    ):
-        expected = grand_total - adjustments
-        compared_with = "total_minus_adjustments"
-
-    elif (
-        grand_total is not None
-        and adjustments_valid
-        and not any(key in summary for key in adjustment_keys)
-    ):
-        expected = grand_total
-        compared_with = "total"
-
-    # Missing prices make the sum incomplete.
-    if missing_prices:
-        difference = None
-        matches = None
-
-    elif expected is not None:
-        difference = detected_total - expected
-        matches = abs(difference) <= CENT
-
-    else:
-        difference = None
-        matches = None
-
-    # Even matching arithmetic does not resolve
-    # OCR uncertainty or unreadable summary fields.
-    summary_needs_review = any(
-        key.endswith("_needs_review") and value
-        for key, value in summary.items()
-    )
-
-    needs_review = bool(
-        missing_prices
-        or review_items
-        or summary_needs_review
-        or matches is not True
-    )
-
-    if missing_prices:
-        message = (
-            "Some item prices are missing. "
-            "Review them before splitting."
-        )
-    elif matches is False:
-        message = (
-            "Extracted item prices do not match "
-            "the printed receipt amount."
-        )
-    elif matches is None:
-        message = (
-            "Could not verify the receipt total. "
-            "Review the extracted amounts."
-        )
-    elif needs_review:
-        message = (
-            "Amounts are consistent, but some "
-            "OCR results still need review."
-        )
-    else:
-        message = (
-            "Amounts are consistent with the "
-            "printed receipt."
-        )
-
-    return {
-        "detected_total": money(detected_total),
-        "subtotal_matches": matches,
-        "difference": (
-            money(difference)
-            if difference is not None
-            else None
-        ),
-        "compared_with": compared_with,
-        "expected_amount": (
-            money(expected)
-            if expected is not None
-            else None
-        ),
-        "missing_price_indices": missing_prices,
-        "review_item_indices": review_items,
-        "needs_review": needs_review,
-        "ready_to_split": not needs_review,
-        "message": message
-    }
+        n = to_amount(summary.get(key))
+        if n is None or (n < 0 and key not in ('discount','rounding_adjustment')):
+            valid = False
+            issues.append('Unreadable or invalid '+key)
+            continue
+        adjustments += -abs(n) if key == 'discount' else n
+    rounding = to_amount(summary.get('rounding_adjustment')) or ZERO
+    expected, compared = subtotal, 'subtotal' if subtotal is not None else None
+    if expected is None and valid:
+        if payable is not None:
+            expected, compared = payable-adjustments, 'amount_payable_minus_adjustments'
+        elif total is not None:
+            expected = total-adjustments+(rounding if 'amount_payable' in summary else ZERO)
+            compared = 'total_minus_adjustments' if any(k in summary for k in keys) else 'total'
+    diff = detected-expected if expected is not None and not missing and items else None
+    matches = abs(diff)<=CENT if diff is not None else None
+    base = subtotal if subtotal is not None else detected if items and not missing else None
+    calculated = base+adjustments if base is not None and valid else None
+    grand_matches = None
+    if calculated is not None:
+        for field, printed, target in [('total',total,calculated-rounding if payable is not None else calculated),('amount_payable',payable,calculated)]:
+            if printed is None: continue
+            ok = abs(printed-target)<=CENT
+            grand_matches = ok if grand_matches is None else grand_matches and ok
+            if not ok:
+                issues.append(field+' does not match calculated amount')
+                raw = money(printed)
+                if raw.startswith('7') and to_amount(raw[1:]) == target and matches is True:
+                    suggestions.append({'field':field,'original':raw,'suggested':money(target),'reason':'Possible rupee symbol recognized as 7; verify against receipt.'})
+    if subtotal is not None and subtotal < 0: issues.append('Negative subtotal')
+    if not items: issues.append('No items extracted')
+    if 'gst' in summary and any(k in summary for k in ('cgst','sgst','igst')):
+        issues.append('Generic and component GST both present; check for duplicate tax')
+    count = summary.get('printed_item_count')
+    if count is not None and to_amount(count) != Decimal(len(items)):
+        issues.append('Printed item count differs from extracted rows')
+    summary_review = any(k.endswith('_needs_review') and v for k,v in summary.items())
+    needs = bool(missing or review or issues or summary_review or matches is not True)
+    message = ('Some item prices are missing. Review them before splitting.' if missing else
+               'Extracted item prices do not match the printed receipt amount.' if matches is False else
+               'Could not verify the receipt total.' if matches is None else
+               'Review receipt amounts and OCR warnings before splitting.' if needs else
+               'Amounts are consistent with the printed receipt.')
+    return {'detected_total':money(detected),'subtotal_matches':matches,'difference':money(diff),
+            'compared_with':compared,'expected_amount':money(expected),'missing_price_indices':missing,
+            'review_item_indices':review,'needs_review':needs,'ready_to_split':not needs,'message':message,
+            'calculated_grand_total':money(calculated),'grand_total_matches':grand_matches,
+            'issues':issues,'suggested_corrections':suggestions}

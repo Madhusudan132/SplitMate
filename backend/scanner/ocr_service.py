@@ -12,7 +12,7 @@ import pytesseract
 from PIL import Image, ImageOps
 from pytesseract import Output
 
-from .receipt_parser import parse_receipt
+from .receipt_parser import parse_receipt, header_layout, parse_row
 from .receipt_validator import validate_receipt
 
 
@@ -73,6 +73,113 @@ def prepare_image(image_file, max_dimension=4000):
         )
 
     return np.array(image)
+
+
+def preprocess_receipt(rgb):
+    """Conservative bright-paper crop and small-angle deskew."""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        c = max(contours, key=cv2.contourArea)
+        x, y, cw, ch = cv2.boundingRect(c)
+        if cv2.contourArea(c) > .35*h*w and cw > .35*w and ch > .65*h:
+            pad = max(12, int(.04*max(cw,ch)))
+            rgb = rgb[max(0,y-pad):min(h,y+ch+pad), max(0,x-pad):min(w,x+cw+pad)]
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 50, 150)
+    segments = cv2.HoughLinesP(edges, 1, np.pi/180, 80, minLineLength=max(40, gray.shape[1]//5), maxLineGap=12)
+    angles = []
+    if segments is not None:
+        for x1, y1, x2, y2 in segments.reshape(-1, 4):
+            a = np.degrees(np.arctan2(y2-y1,x2-x1))
+            a = (a+90)%180-90
+            if abs(a) <= 8: angles.append(a)
+    if len(angles) >= 5:
+        angle = float(median(angles))
+        if .5 < abs(angle) <= 8 and median(abs(a-angle) for a in angles) < 1.5:
+            h,w = gray.shape
+            pad = int(max(h,w)*.08)+4
+            rgb = cv2.copyMakeBorder(rgb,pad,pad,pad,pad,cv2.BORDER_CONSTANT,value=(255,255,255))
+            h,w = rgb.shape[:2]
+            rgb = cv2.warpAffine(rgb,cv2.getRotationMatrix2D((w/2,h/2),angle,1),(w,h),borderValue=(255,255,255))
+    return rgb
+
+
+def repair_rows(result, budget=8):
+    """Use neighboring valid rows to locate numeric columns; preserve names."""
+    lines = result['lines']
+    texts = [line['text'] for line in lines]
+    layout = None
+    samples = []
+    pending = []
+    for i, line in enumerate(lines):
+        text = line['text']
+        header = header_layout(text)
+        if header:
+            layout = header
+            continue
+        if layout and SUMMARY_RE.match(text):
+            break
+        if not layout or layout[1] != ['qty', 'rate', 'total']:
+            continue
+        old = parse_row(text, layout)
+        if not old:
+            continue
+        words = line['words']
+        if not old.get('needs_review') and len(words) >= 4:
+            tail = words[-3:]
+            if all(re.fullmatch(r'\d+(?:[.,]\d+)*', w['text']) for w in tail):
+                samples.append(tail)
+        elif old.get('needs_review'):
+            pending.append((i, line, old, layout))
+    attempts = 0
+    changed = []
+    image = result['image']
+    if len(samples) >= 3:
+        centers = [median((row[j]['left'] + row[j]['right']) / 2 for row in samples) for j in range(3)]
+        edges = [int(median(row[0]['left'] for row in samples) - 8),
+                 int((centers[0]+centers[1])/2), int((centers[1]+centers[2])/2),
+                 int(max(row[2]['right'] for row in samples)+8)]
+        if all(a < b for a,b in zip(edges, edges[1:])):
+            for i, line, old, layout in pending:
+                if attempts + 3 > budget:
+                    break
+                readings = []
+                for left,right in zip(edges,edges[1:]):
+                    crop = image[max(0,line['top']-4):min(image.shape[0],line['bottom']+4), max(0,left):min(image.shape[1],right)]
+                    attempts += 1
+                    readings.append(numeric_ocr(crop).strip())
+                qty, rate, total = readings
+                if not re.fullmatch(r'[1-9]\d{0,3}', qty):
+                    continue
+                r,t = to_decimal(rate.replace(',', '')), to_decimal(total.replace(',', ''))
+                if r is None or t is None or r <= 0 or t <= 0 or abs(r*int(qty)-t)>Decimal('0.01'):
+                    continue
+                original_total = to_decimal(old.get('total_price'))
+                if original_total is not None and original_total != t:
+                    continue
+                prefix = re.match(r'^\d+[.)]?\s+', texts[i]) if layout[0] else None
+                if layout[0] and not prefix:
+                    continue
+                candidate = (prefix.group() if prefix else '') + old['name'] + f' {qty} {r:.2f} {t:.2f}'
+                new = parse_row(candidate, layout)
+                if new and not new.get('needs_review') and new['name'] == old['name']:
+                    texts[i] = candidate
+                    changed.append((i, old['name']))
+    if changed:
+        parsed = parse_receipt('\n'.join(texts))
+        # Never certify a repaired row automatically, including duplicate names.
+        names = {normalize_name(name) for _,name in changed}
+        for item in parsed['items']:
+            if normalize_name(item['name']) in names:
+                item['needs_review'] = True
+        if len(parsed['items']) == len(result['parsed']['items']):
+            result['parsed'] = parsed
+            result['repaired_text'] = '\n'.join(texts)
+            result['recovered_rows'] = len(changed)
+    return attempts
 
 
 def create_variants(rgb_image):
@@ -567,7 +674,10 @@ def collect_price_candidates(
         if matched_index is not None:
             used_lines.add(matched_index)
 
-        alternatives = get_price_candidates(
+        if os.getenv("OCR_FAST_MODE", "1") == "1" and not item.get("needs_review") and to_decimal(item.get("total_price")) is not None:
+            alternatives = [str(item.get("raw_price") or item["total_price"])]
+        else:
+            alternatives = get_price_candidates(
             image,
             matched,
             force=force or bool(item.get("needs_review")) or to_decimal(item.get("total_price")) is None,
@@ -583,7 +693,7 @@ def collect_price_candidates(
     return candidates
 
 
-ADJUSTMENTS = ("cgst", "sgst", "igst", "service_charge", "discount")
+ADJUSTMENTS = ("cgst", "sgst", "igst", "gst", "service_charge", "discount")
 
 
 def relevant_confidence(parsed, lines):
@@ -659,8 +769,77 @@ def receipt_signature(parsed):
     return items, summary
 
 
+def arithmetic_verified(result):
+    """Conservative single-pass path: independent printed checks."""
+    parsed = result["parsed"]
+    summary = parsed["summary"]
+    if result["validation"].get("ready_to_split") is not True:
+        return False
+    if not parsed["items"] or result["item_confidence"] < 65:
+        return False
+    subtotal = to_decimal(summary.get("subtotal"))
+    total = to_decimal(summary.get("total"))
+    if subtotal is None or total is None or subtotal <= 0 or total <= 0:
+        return False
+    calculated = Decimal("0")
+    for item in parsed["items"]:
+        unit = to_decimal(item.get("unit_price"))
+        price = to_decimal(item.get("total_price"))
+        qty = item.get("quantity")
+        if (item.get("needs_review") or unit is None or price is None
+                or unit <= 0 or price <= 0 or not isinstance(qty, int) or qty <= 0):
+            return False
+        if abs(unit * qty - price) > Decimal("0.01"):
+            return False
+        calculated += price
+    if abs(calculated - subtotal) > Decimal("0.01"):
+        return False
+    for key in ADJUSTMENTS:
+        if key in summary:
+            value = to_decimal(summary[key])
+            if value is None or value < 0:
+                return False
+            calculated += -value if key == "discount" else value
+    return abs(calculated - total) <= Decimal("0.01")
+
+
+def stable_review_pair(first, second):
+    """Stop only on matching, complete numbered tables; never approve a mismatch."""
+    if first['variant'] == second['variant']:
+        return False
+    a, b = first['parsed'], second['parsed']
+    if a != b or len(a['items']) < 3:
+        return False
+    if min(first['item_confidence'], second['item_confidence']) < 65:
+        return False
+    for result in (first, second):
+        v = result['validation']
+        if v.get('subtotal_matches') is not False or v.get('grand_total_matches') is not True:
+            return False
+        if v.get('missing_price_indices') or v.get('issues'):
+            return False
+        serials = []
+        layout = None
+        for line in result['lines']:
+            text = line['text']
+            header = header_layout(text)
+            if header:
+                layout = header
+                continue
+            if layout and SUMMARY_RE.match(text):
+                break
+            if layout and layout[0]:
+                match = re.match(r'^([0-9]+)[.)]?\s+', text)
+                if match:
+                    serials.append(int(match.group(1)))
+        if serials != list(range(1, len(a['items']) + 1)):
+            return False
+    return True
+
+
 def run_passes(rgb_image, results, fast_mode, max_passes=8):
-    for variant_name, image in create_variants(rgb_image):
+    initial_count = len(results)
+    for variant_name, image in sorted(create_variants(rgb_image), key=lambda v: v[0] != "grayscale") if fast_mode else create_variants(rgb_image):
         for psm in (4, 6):
             pass_started = perf_counter()
             data = pytesseract.image_to_data(
@@ -684,14 +863,26 @@ def run_passes(rgb_image, results, fast_mode, max_passes=8):
             print(f"SplitMate OCR {variant_name}/{psm}: "
                   f"{perf_counter() - pass_started:.2f}s | overall={confidence} | items={item_confidence} | numeric_min={numeric_confidence} | validation={validation.get('ready_to_split')}", flush=True)
         # Require two strong readings agreeing on all parsed fields.
+        if len(results) - initial_count < 2:
+            continue
         first, second = results[-2:]
         if (fast_mode and is_strong_result(first) and is_strong_result(second)
                 and receipt_signature(first["parsed"]) == receipt_signature(second["parsed"])):
             print("SplitMate OCR early exit: matching validated readings", flush=True)
             return True
 
+        if fast_mode:
+            batch = results[initial_count:]
+            for i, left in enumerate(batch):
+                for right in batch[i+1:]:
+                    if stable_review_pair(left, right):
+                        left['stable_review_exit'] = right['stable_review_exit'] = True
+                        results[:] = [r for r in results if r is not left and r is not right] + [left, right]
+                        print("SplitMate OCR early exit: stable numbered table; review required", flush=True)
+                        return True
+
         print(f"SplitMate OCR continue: {strong_result_reasons(first)} / {strong_result_reasons(second)}; agreement={receipt_signature(first['parsed']) == receipt_signature(second['parsed'])}", flush=True)
-        if len(results) >= max_passes:
+        if len(results) - initial_count >= max_passes:
             break
     return False
 
@@ -700,17 +891,21 @@ def read_receipt(image_file):
     started = perf_counter()
     fast_mode = os.getenv("OCR_FAST_MODE", "1") == "1"
     try:
-        max_dimension = max(1200, min(4000, int(os.getenv("OCR_MAX_DIMENSION", "2000"))))
+        max_dimension = max(1200, min(4000, int(os.getenv("OCR_MAX_DIMENSION", "4000"))))
     except ValueError:
-        max_dimension = 2000
+        max_dimension = 4000
     # Preserve original resolution for exhaustive mode and fallback.
     original = prepare_image(image_file, 4000)
-    rgb_image = original
+    rgb_image = preprocess_receipt(original) if fast_mode else original
     if fast_mode and max(original.shape[:2]) > max_dimension:
-        scale = max_dimension / max(original.shape[:2])
-        rgb_image = cv2.resize(original, (max(1, round(original.shape[1] * scale)),
-                                         max(1, round(original.shape[0] * scale))),
+        scale = min(1, max_dimension / max(rgb_image.shape[:2]))
+        rgb_image = cv2.resize(rgb_image, (max(1, round(rgb_image.shape[1] * scale)),
+                                         max(1, round(rgb_image.shape[0] * scale))),
                                interpolation=cv2.INTER_AREA)
+    # A copy with identical pixels is not a distinct OCR input.
+    same_pixels = rgb_image.shape == original.shape and np.array_equal(rgb_image, original)
+    if same_pixels:
+        rgb_image = original
     results = []
 
     accepted = run_passes(rgb_image, results, fast_mode,
@@ -718,28 +913,39 @@ def read_receipt(image_file):
     if fast_mode and not accepted and rgb_image is not original:
         print("SplitMate OCR: full-resolution fallback", flush=True)
         fallback = []
-        run_passes(original, fallback, False)
+        fallback_accepted = run_passes(original, fallback, True)
         results.extend(fallback)
-        selection = fallback
+        accepted = fallback_accepted
+        selection = fallback[-2:] if fallback_accepted else results
     else:
-        selection = results[-2:] if accepted else results
+        selection = [results[-1]] if accepted and arithmetic_verified(results[-1]) else (results[-2:] if accepted else results)
 
     best = max(
         selection,
         key=lambda result: result["score"],
     )
 
+    row_attempts = repair_rows(best) if fast_mode else 0
     items = [
         dict(item)
         for item in best["parsed"]["items"]
     ]
 
-    price_candidates = collect_price_candidates(
-        best["image"],
-        best["lines"],
-        items,
-        force=not fast_mode or not accepted or not is_strong_result(best),
-    )
+    if fast_mode and accepted and arithmetic_verified(best):
+        # All line totals independently reconcile; retain original readings.
+        price_candidates = [
+            {"item_index": i, "item_name": item["name"],
+             "line": (find_item_line(item, best["lines"]) or {}).get("text", ""),
+             "alternatives": [str(item.get("raw_price") or item["total_price"])]}
+            for i, item in enumerate(items)
+        ]
+    else:
+        price_candidates = collect_price_candidates(
+            best["image"],
+            best["lines"],
+            items,
+            force=False,
+        )
 
     # Compare numeric alternatives with the
     # selected OCR value. A disagreement indicates
@@ -786,6 +992,13 @@ def read_receipt(image_file):
             "item_confidence": best["item_confidence"],
             "numeric_confidence": best["numeric_confidence"],
             "passes_tested": len(results),
+            "duplicate_preprocessing_skipped": bool(fast_mode and same_pixels),
+            "optimization_version": "phase6.1-adaptive",
+            "stable_review_exit": bool(best.get("stable_review_exit")),
+            "row_rescans": row_attempts,
+            "recovered_rows": best.get("recovered_rows", 0),
+            "elapsed_seconds": round(perf_counter() - started, 2),
+            "repaired_text": best.get("repaired_text"),
             "reconstruction": "position_based",
             "item_count": len(items),
         },
