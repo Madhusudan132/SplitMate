@@ -304,7 +304,19 @@ export default function Settlement() {
     "Dinner with Friends"
   );
 
+  const [online, setOnline] = useState(() => navigator.onLine);
   const [savingBill, setSavingBill] = useState(false);
+
+  useEffect(() => {
+    const syncConnectivity = () => setOnline(navigator.onLine);
+    window.addEventListener("online", syncConnectivity);
+    window.addEventListener("offline", syncConnectivity);
+    syncConnectivity();
+    return () => {
+      window.removeEventListener("online", syncConnectivity);
+      window.removeEventListener("offline", syncConnectivity);
+    };
+  }, []);
   const [saveError, setSaveError] = useState("");
 
   const [expandedQRs, setExpandedQRs] = useState({});
@@ -415,6 +427,10 @@ export default function Settlement() {
   }
 
   function updatePayment(id, value) {
+    if (payments[id] === value) return;
+    if (transfers.some((transfer) => getStatus(transfer) !== "pending")) {
+      if (!window.confirm("Changing restaurant payments resets all payment tracking. Only continue after checking payments already sent or received.")) return;
+    }
     setTracking((current) => ({
       ...current,
       payments: {
@@ -431,6 +447,7 @@ export default function Settlement() {
   }
 
   function updateUpiId(friendId, value) {
+    if (transfers.some((transfer) => transfer.toId === friendId && getStatus(transfer) !== "pending")) return;
     setTracking((current) => ({
       ...current,
       upiIds: {
@@ -443,6 +460,7 @@ export default function Settlement() {
   }
 
   function toggleQRCode(transfer) {
+    if (getStatus(transfer) !== "pending") return;
     const key = transferKey(transfer);
 
     setExpandedQRs((current) => ({
@@ -477,7 +495,10 @@ export default function Settlement() {
       return;
     }
 
+    if (nextStatus === "pending" && currentStatus !== "pending" &&
+        !window.confirm("Reset payment status? Verify that money has not already been sent before paying again.")) return;
     const key = transferKey(transfer);
+    setExpandedQRs((current) => ({ ...current, [key]: false }));
 
     setTracking((current) => {
       const previous =
@@ -508,6 +529,11 @@ export default function Settlement() {
       !data ||
       savingBill
     ) {
+      return;
+    }
+
+    if (!navigator.onLine) {
+      setOnline(false);
       return;
     }
 
@@ -593,14 +619,22 @@ export default function Settlement() {
         upiIds: cleanedUpiIds,
       };
 
+      if (!navigator.onLine) {
+        setOnline(false);
+        return;
+      }
+
       const saved = await historyApi.create(payload);
 
       navigate(`/history/${saved.id}`);
     } catch (error) {
-      setSaveError(
-        error.message ||
-        "Unable to save bill."
-      );
+      if (!navigator.onLine || error instanceof TypeError) {
+        setSaveError(
+          "Could not confirm whether the bill was saved. Check Bill History after reconnecting before retrying to avoid duplicate entries."
+        );
+      } else {
+        setSaveError(error.message || "Unable to save bill.");
+      }
     } finally {
       setSavingBill(false);
     }
@@ -912,7 +946,7 @@ export default function Settlement() {
                           </div>
 
                           {/* UPI QR GENERATION */}
-                          <div
+                          {status === "pending" && <div
                             style={{
                               marginTop: 12,
                               marginBottom: 12,
@@ -950,6 +984,7 @@ export default function Settlement() {
                                     transfer.toId
                                   ] || ""
                                 }
+                                readOnly={transfers.some((t) => t.toId === transfer.toId && getStatus(t) !== "pending")}
                                 onUpiIdChange={(
                                   value
                                 ) =>
@@ -960,7 +995,7 @@ export default function Settlement() {
                                 }
                               />
                             )}
-                          </div>
+                          </div>}
 
                           {/* PAYMENT STATUS */}
                           <span
@@ -1117,7 +1152,7 @@ export default function Settlement() {
                   <p>
                     Save this settlement and
                     its UPI recipient details
-                    to Django so you can
+                    to your online history so you can
                     reopen it later.
                   </p>
 
@@ -1143,15 +1178,25 @@ export default function Settlement() {
                   <button
                     type="button"
                     className="small-button"
-                    disabled={savingBill}
+                    disabled={savingBill || !online}
                     onClick={saveBillToHistory}
                   >
                     <Save size={18} />
 
                     {savingBill
                       ? "Saving..."
-                      : "Save Bill to History"}
+                      : !online
+                        ? "Save unavailable offline"
+                        : "Save Bill to History"}
                   </button>
+
+                  {!online && (
+                    <p className="validation-message" role="status">
+                      <AlertTriangle size={17} />
+                      You're offline. Reconnect to save your bill to history.
+                      You can continue calculating and tracking settlements locally.
+                    </p>
+                  )}
 
                   {saveError && (
                     <p className="validation-message">

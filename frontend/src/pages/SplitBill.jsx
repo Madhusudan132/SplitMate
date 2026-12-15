@@ -191,6 +191,7 @@ function readReceipt() {
 
     const summary = receipt.summary;
 
+    const gst = toPaise(summary.gst ?? "0");
     const cgst = toPaise(summary.cgst ?? "0");
     const sgst = toPaise(summary.sgst ?? "0");
     const igst = toPaise(summary.igst ?? "0");
@@ -201,12 +202,13 @@ function readReceipt() {
       summary.discount ?? "0"
     );
     const roundOff = toPaise(
-      summary.round_off ?? "0",
+      summary.round_off ?? summary.rounding_adjustment ?? "0",
       true
     );
 
     if (
       [
+        gst,
         cgst,
         sgst,
         igst,
@@ -218,7 +220,9 @@ function readReceipt() {
       return null;
     }
 
-    const totalTax = cgst + sgst + igst;
+    if (gst > 0 && [cgst, sgst, igst].some(value => value > 0)) return null;
+
+    const totalTax = gst + cgst + sgst + igst;
 
     const adjustments =
       totalTax + service - discount + roundOff;
@@ -737,6 +741,8 @@ export default function SplitBill() {
       tax: receipt.totalTax,
       grandTotal: receipt.grandTotal,
 
+      gst: toPaise(receipt.summary.gst ?? "0"),
+
       cgst: toPaise(
         receipt.summary.cgst ?? "0"
       ),
@@ -758,7 +764,7 @@ export default function SplitBill() {
       ),
 
       roundOff: toPaise(
-        receipt.summary.round_off ?? "0",
+        receipt.summary.round_off ?? receipt.summary.rounding_adjustment ?? "0",
         true
       ),
     };

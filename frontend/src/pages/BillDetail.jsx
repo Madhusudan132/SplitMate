@@ -18,6 +18,8 @@ import {
   Hourglass,
   QrCode,
   Wallet,
+  WifiOff,
+  RefreshCw,
 } from "lucide-react";
 
 import { historyApi } from "../api/history";
@@ -65,6 +67,9 @@ function getStatusLabel(status) {
 export default function BillDetail() {
   const { id } = useParams();
 
+  const [online, setOnline] = useState(() => navigator.onLine);
+  const [retry, setRetry] = useState(0);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
   const [bill, setBill] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -80,6 +85,46 @@ export default function BillDetail() {
   const [expandedQRs, setExpandedQRs] = useState({});
 
   useEffect(() => {
+    function syncConnection() {
+      setOnline(navigator.onLine);
+      if (!navigator.onLine) {
+        setNeedsRefresh(true);
+        setExpandedQRs({});
+      }
+    }
+    window.addEventListener("online", syncConnection);
+    window.addEventListener("offline", syncConnection);
+    syncConnection();
+    return () => {
+      window.removeEventListener("online", syncConnection);
+      window.removeEventListener("offline", syncConnection);
+    };
+  }, []);
+
+  const writesDisabled = saving || !online || needsRefresh;
+
+  function refreshBill() {
+    if (!navigator.onLine || saving) return;
+    if ((upiDirty || editingTitle) && !window.confirm(
+      "Refreshing discards unsaved changes. Continue?"
+    )) return;
+    setRetry((value) => value + 1);
+  }
+
+  function canWrite() {
+    if (!bill || saving) return false;
+    if (!navigator.onLine || needsRefresh) {
+      setError("Reconnect and refresh this bill before making changes.");
+      return false;
+    }
+    return true;
+  }
+
+  function recipientLocked(friendId) {
+    return bill?.transfers.some((t) => t.toId === friendId && getPaymentStatus(t) !== "pending");
+  }
+
+  useEffect(() => {
     let active = true;
 
     async function loadBill() {
@@ -93,10 +138,14 @@ export default function BillDetail() {
 
       try {
         const result = await historyApi.get(id);
+        if (!result || !Array.isArray(result.friends) || !Array.isArray(result.transfers) || !result.payments) {
+          throw new Error("The server returned invalid bill details.");
+        }
 
         if (!active) return;
 
         setBill(result);
+        setNeedsRefresh(!navigator.onLine);
         setNewTitle(result.title);
         setUpiIds(result.upiIds ?? {});
       } catch (err) {
@@ -115,9 +164,10 @@ export default function BillDetail() {
     return () => {
       active = false;
     };
-  }, [id]);
+  }, [id, retry]);
 
   function updateUpiId(friendId, value) {
+    if (!canWrite() || recipientLocked(friendId)) return;
     setUpiIds((current) => ({
       ...current,
       [friendId]: value,
@@ -129,6 +179,7 @@ export default function BillDetail() {
   }
 
   function toggleQRCode(index) {
+    if (!online || needsRefresh || !navigator.onLine || getPaymentStatus(bill?.transfers[index]) !== "pending") return;
     setExpandedQRs((current) => ({
       ...current,
       [index]: !current[index],
@@ -136,7 +187,7 @@ export default function BillDetail() {
   }
 
   async function saveUpiIds() {
-    if (!bill || saving) return;
+    if (!canWrite()) return;
 
     const cleaned = {};
 
@@ -179,6 +230,8 @@ export default function BillDetail() {
         "Recipient UPI IDs saved successfully."
       );
     } catch (err) {
+      setNeedsRefresh(true);
+      setExpandedQRs({});
       setError(
         err.message || "Could not save UPI IDs."
       );
@@ -188,7 +241,7 @@ export default function BillDetail() {
   }
 
   async function renameBill() {
-    if (!bill || saving) return;
+    if (!canWrite()) return;
 
     const title = newTitle.trim();
 
@@ -222,6 +275,8 @@ export default function BillDetail() {
         "Bill name updated successfully."
       );
     } catch (err) {
+      setNeedsRefresh(true);
+      setExpandedQRs({});
       setError(
         err.message || "Could not rename bill."
       );
@@ -242,7 +297,7 @@ export default function BillDetail() {
     index,
     nextStatus
   ) {
-    if (!bill || saving) return;
+    if (!canWrite()) return;
 
     if (
       !["pending", "awaiting", "confirmed"].includes(
@@ -277,6 +332,12 @@ export default function BillDetail() {
       return;
     }
 
+    if (nextStatus === "pending" && !window.confirm("Reset payment status? Verify that money has not already been sent before paying again.")) return;
+    if (upiDirty) {
+      setError("Save your UPI changes before updating payment status.");
+      return;
+    }
+    setExpandedQRs({});
     setSaving(true);
     setError("");
     setMessage("");
@@ -307,6 +368,8 @@ export default function BillDetail() {
         );
       }
     } catch (err) {
+      setNeedsRefresh(true);
+      setExpandedQRs({});
       setError(
         err.message || "Could not update payment."
       );
@@ -338,7 +401,10 @@ export default function BillDetail() {
             Bill Unavailable
           </h2>
 
-          <p>{error || "Bill not found."}</p>
+          <p>{!online ? "You're offline. Reconnect to load this bill." : error || "Bill not found."}</p>
+          <button type="button" className="small-button" disabled={!online || saving} onClick={refreshBill}>
+            <RefreshCw size={17} /> Try Again
+          </button>
 
           <Link
             to="/history"
@@ -411,7 +477,7 @@ export default function BillDetail() {
             <button
               type="button"
               className="history-icon-button"
-              disabled={saving}
+              disabled={writesDisabled}
               onClick={() => {
                 setNewTitle(bill.title);
                 setEditingTitle(true);
@@ -435,6 +501,7 @@ export default function BillDetail() {
               type="text"
               value={newTitle}
               maxLength={120}
+              disabled={writesDisabled}
               autoFocus
               onChange={(event) =>
                 setNewTitle(event.target.value)
@@ -446,7 +513,7 @@ export default function BillDetail() {
               type="submit"
               className="small-button"
               disabled={
-                saving || !newTitle.trim()
+                writesDisabled || !newTitle.trim()
               }
             >
               <Save size={17} />
@@ -503,6 +570,16 @@ export default function BillDetail() {
           {isSettled ? "Settled" : "Pending"}
         </span>
       </div>
+
+      {(!online || needsRefresh) && (
+        <p className="validation-message" role="status">
+          <WifiOff size={17} />
+          {!online ? "You're offline. Showing last loaded details. Payment actions are unavailable." : "Refresh this bill to verify the latest payment status before making changes."}
+        </p>
+      )}
+      <button type="button" className="small-button" disabled={!online || saving} onClick={refreshBill}>
+        <RefreshCw size={17} /> Refresh Bill
+      </button>
 
       {error && (
         <p
@@ -659,7 +736,7 @@ export default function BillDetail() {
                       </div>
 
                       {/* UPI QR */}
-                      <div className="neo-detail-qr-section">
+                      {status === "pending" && online && !needsRefresh && <div className="neo-detail-qr-section">
                         <button
                           type="button"
                           className="small-button neo-detail-qr-button"
@@ -689,6 +766,7 @@ export default function BillDetail() {
                                   transfer.toId
                                 ] || ""
                               }
+                              readOnly={writesDisabled || recipientLocked(transfer.toId)}
                               onUpiIdChange={(value) =>
                                 updateUpiId(
                                   transfer.toId,
@@ -698,7 +776,7 @@ export default function BillDetail() {
                             />
                           </div>
                         )}
-                      </div>
+                      </div>}
 
                       {/* PAYMENT STATUS */}
                       <span
@@ -726,7 +804,7 @@ export default function BillDetail() {
                           <button
                             type="button"
                             className="small-button"
-                            disabled={saving}
+                            disabled={writesDisabled}
                             onClick={() =>
                               updatePaymentStatus(
                                 index,
@@ -743,7 +821,7 @@ export default function BillDetail() {
                           <button
                             type="button"
                             className="small-button"
-                            disabled={saving}
+                            disabled={writesDisabled}
                             onClick={() =>
                               updatePaymentStatus(
                                 index,
@@ -760,7 +838,7 @@ export default function BillDetail() {
                           <button
                             type="button"
                             className="small-button"
-                            disabled={saving}
+                            disabled={writesDisabled}
                             onClick={() =>
                               updatePaymentStatus(
                                 index,
@@ -794,7 +872,7 @@ export default function BillDetail() {
               <button
                 type="button"
                 className="small-button"
-                disabled={saving || !upiDirty}
+                disabled={writesDisabled || !upiDirty}
                 onClick={saveUpiIds}
               >
                 <Save size={17} />

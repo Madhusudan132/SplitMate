@@ -1,5 +1,5 @@
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import {
@@ -56,6 +56,9 @@ function formatDate(value) {
 
 export default function BillHistory() {
   const [bills, setBills] = useState([]);
+  const [isOffline, setIsOffline] = useState(() => !navigator.onLine);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const busyRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState(false);
@@ -70,6 +73,14 @@ export default function BillHistory() {
   // ==========================================
 
   async function loadBills() {
+    if (busyRef.current) return;
+    if (!navigator.onLine) {
+      setLoading(false);
+      setLoadError(true);
+      setError("Connect to the internet to access your saved bills.");
+      return;
+    }
+    busyRef.current = true;
     setLoading(true);
     setError("");
     setLoadError(false);
@@ -77,11 +88,11 @@ export default function BillHistory() {
     try {
       const result = await historyApi.list();
 
-      setBills(
-        Array.isArray(result.bills)
-          ? result.bills
-          : []
-      );
+      if (!Array.isArray(result?.bills)) {
+        throw new Error("The server returned an invalid bill list.");
+      }
+      setBills(result.bills);
+      setHasLoaded(true);
     } catch (err) {
       setLoadError(true);
 
@@ -89,12 +100,23 @@ export default function BillHistory() {
         err.message || "Unable to load bill history."
       );
     } finally {
+      busyRef.current = false;
       setLoading(false);
     }
   }
 
   useEffect(() => {
+    function updateConnection() {
+      setIsOffline(!navigator.onLine);
+    }
+    window.addEventListener("online", updateConnection);
+    window.addEventListener("offline", updateConnection);
+    updateConnection();
     loadBills();
+    return () => {
+      window.removeEventListener("online", updateConnection);
+      window.removeEventListener("offline", updateConnection);
+    };
   }, []);
 
   // ==========================================
@@ -102,11 +124,21 @@ export default function BillHistory() {
   // ==========================================
 
   async function deleteBill(bill) {
+    if (busyRef.current) return;
+    if (!navigator.onLine) {
+      setError("Reconnect to the internet before deleting a bill.");
+      return;
+    }
     const confirmed = window.confirm(
       `Delete "${bill.title}" permanently?\n\nThis action cannot be undone.`
     );
 
     if (!confirmed) return;
+    if (!navigator.onLine) {
+      setError("Reconnect to the internet before deleting a bill.");
+      return;
+    }
+    busyRef.current = true;
 
     setDeleting(bill.id);
     setError("");
@@ -122,6 +154,7 @@ export default function BillHistory() {
         err.message || "Unable to delete bill."
       );
     } finally {
+      busyRef.current = false;
       setDeleting(null);
     }
   }
@@ -222,12 +255,7 @@ export default function BillHistory() {
   // OFFLINE STATUS
   // ==========================================
 
-  const isOffline =
-    typeof navigator !== "undefined" &&
-    !navigator.onLine;
-
-  const showLoadFailure =
-    loadError && bills.length === 0;
+  const showLoadFailure = !hasLoaded && (loadError || isOffline);
 
   // ==========================================
   // RENDER
@@ -326,7 +354,7 @@ export default function BillHistory() {
             type="button"
             className="small-button neo-history-refresh"
             onClick={loadBills}
-            disabled={loading}
+            disabled={loading || isOffline || deleting !== null}
           >
             <RefreshCw
               size={17}
@@ -343,7 +371,20 @@ export default function BillHistory() {
             ERROR MESSAGE
         ====================================== */}
 
-        {error && (
+        {isOffline && (
+          <div className="validation-message" role="status">
+            <WifiOff size={22} />
+            <p>{hasLoaded
+              ? "You're offline. Showing previously loaded bills. Reconnect and refresh for the latest information."
+              : "You're offline. Reconnect to load your saved bills."}</p>
+          </div>
+        )}
+        {!isOffline && hasLoaded && loadError && (
+          <p className="validation-message" role="status">
+            Showing previously loaded bills. Refresh to get the latest information.
+          </p>
+        )}
+        {error && !isOffline && (
           <div
             className="validation-message"
             role="alert"
@@ -359,12 +400,12 @@ export default function BillHistory() {
 
             <p>{error}</p>
 
-            {loadError && (
+            {loadError && !showLoadFailure && (
               <button
                 type="button"
                 className="small-button"
                 onClick={loadBills}
-                disabled={loading}
+                disabled={loading || isOffline || deleting !== null}
                 style={{
                   marginTop: "12px",
                 }}
@@ -414,6 +455,7 @@ export default function BillHistory() {
               type="button"
               className="small-button"
               onClick={loadBills}
+              disabled={isOffline || loading || deleting !== null}
             >
               <RefreshCw size={17} />
               Try Again
@@ -707,7 +749,7 @@ export default function BillHistory() {
                           type="button"
                           className="history-delete"
                           disabled={
-                            deleting === bill.id
+                            isOffline || loading || deleting !== null
                           }
                           onClick={() =>
                             deleteBill(bill)

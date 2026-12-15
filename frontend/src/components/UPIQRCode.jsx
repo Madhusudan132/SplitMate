@@ -24,14 +24,18 @@ export default function UPIQRCode({
   amount,
   upiId = "",
   onUpiIdChange,
+  readOnly = false,
 }) {
   const [copied, setCopied] = useState("");
+  const [copyError, setCopyError] = useState("");
 
+  // Validate the amount in integer paise.
   const validAmount =
     Number.isSafeInteger(amount) &&
     amount > 0;
 
-  const cleanUpiId = upiId.trim();
+  // Validate the recipient UPI ID format.
+  const cleanUpiId = String(upiId ?? "").trim();
 
   const validUpiId =
     cleanUpiId.length <= 120 &&
@@ -40,6 +44,7 @@ export default function UPIQRCode({
   const canGenerate =
     validAmount && validUpiId;
 
+  // Generate the UPI payment URI.
   const upiUrl = canGenerate
     ? `upi://pay?${new URLSearchParams({
         pa: cleanUpiId,
@@ -50,28 +55,32 @@ export default function UPIQRCode({
       }).toString()}`
     : "";
 
+  // Reset clipboard feedback when payment details change.
   useEffect(() => {
     setCopied("");
+    setCopyError("");
   }, [upiUrl]);
 
+  // Copy UPI ID or payment link.
   async function copyText(value, type) {
     if (!value) return;
 
+    setCopied("");
+    setCopyError("");
+
     try {
-      await navigator.clipboard.writeText(
-        value
-      );
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard unavailable");
+      }
+
+      await navigator.clipboard.writeText(value);
 
       setCopied(type);
     } catch {
-      setCopied("");
+      setCopyError(
+        "Unable to copy automatically. Please copy the payment details manually."
+      );
     }
-  }
-
-  function openUpiApp() {
-    if (!canGenerate) return;
-
-    window.location.href = upiUrl;
   }
 
   return (
@@ -80,11 +89,11 @@ export default function UPIQRCode({
       style={{
         marginTop: 16,
         padding: 16,
-        border:
-          "1px solid var(--border, #ddd)",
+        border: "1px solid var(--border, #ddd)",
         borderRadius: 16,
       }}
     >
+      {/* HEADER */}
       <h3
         style={{
           display: "flex",
@@ -96,6 +105,7 @@ export default function UPIQRCode({
         Pay with UPI
       </h3>
 
+      {/* PAYMENT DETAILS */}
       <div
         style={{
           display: "flex",
@@ -107,7 +117,7 @@ export default function UPIQRCode({
         <p>
           Recipient:{" "}
           <strong>
-            {recipientName}
+            {recipientName || "Recipient"}
           </strong>
         </p>
 
@@ -122,6 +132,18 @@ export default function UPIQRCode({
         </p>
       </div>
 
+      {/* INVALID AMOUNT WARNING */}
+      {!validAmount && (
+        <p
+          className="validation-message"
+          role="alert"
+          style={{ marginTop: 10 }}
+        >
+          <AlertTriangle size={16} />
+          Invalid payment amount.
+        </p>
+      )}
+
       {/* RECIPIENT UPI ID */}
       <label
         style={{
@@ -133,16 +155,21 @@ export default function UPIQRCode({
 
         <input
           type="text"
-          value={upiId}
+          value={upiId ?? ""}
           placeholder="example@upi"
-          onChange={(event) =>
-            onUpiIdChange?.(
-              event.target.value
-            )
-          }
+          maxLength={120}
+          readOnly={readOnly}
+          onChange={(event) => {
+            if (!readOnly) {
+              onUpiIdChange?.(event.target.value);
+            }
+          }}
           autoComplete="off"
           autoCapitalize="none"
           spellCheck={false}
+          aria-invalid={
+            cleanUpiId.length > 0 && !validUpiId
+          }
           style={{
             display: "block",
             boxSizing: "border-box",
@@ -150,23 +177,40 @@ export default function UPIQRCode({
             marginTop: 8,
             padding: 12,
             borderRadius: 10,
+            opacity: readOnly ? 0.75 : 1,
+            cursor: readOnly ? "not-allowed" : "text",
           }}
         />
       </label>
 
-      {!validUpiId &&
-        cleanUpiId.length > 0 && (
-          <p
-            className="validation-message"
-            role="alert"
-            style={{
-              marginTop: 10,
-            }}
-          >
-            <AlertTriangle size={16} />
-            Enter a valid UPI ID.
-          </p>
-        )}
+      {/* LOCKED UPI ID MESSAGE */}
+      {readOnly && (
+        <p
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            marginTop: 10,
+            fontSize: 12,
+            opacity: 0.8,
+          }}
+        >
+          <ShieldCheck size={16} />
+          Recipient UPI ID is locked.
+        </p>
+      )}
+
+      {/* INVALID UPI ID WARNING */}
+      {!validUpiId && cleanUpiId.length > 0 && (
+        <p
+          className="validation-message"
+          role="alert"
+          style={{ marginTop: 10 }}
+        >
+          <AlertTriangle size={16} />
+          Enter a valid UPI ID.
+        </p>
+      )}
 
       {canGenerate ? (
         <>
@@ -185,9 +229,12 @@ export default function UPIQRCode({
               value={upiUrl}
               size={220}
               level="M"
-              marginSize={2}
+              marginSize={4}
               bgColor="#ffffff"
               fgColor="#111111"
+              title={`UPI payment of ₹${formatAmount(
+                amount
+              )} to ${recipientName || "Recipient"}`}
               style={{
                 maxWidth: "100%",
                 height: "auto",
@@ -195,6 +242,7 @@ export default function UPIQRCode({
             />
           </div>
 
+          {/* QR SCANNING INSTRUCTIONS */}
           <p
             style={{
               textAlign: "center",
@@ -203,8 +251,8 @@ export default function UPIQRCode({
               opacity: 0.8,
             }}
           >
-            Scan this QR code using
-            any supported UPI app.
+            Scan this QR code using any supported
+            UPI app.
           </p>
 
           {/* MOBILE UPI PAYMENT */}
@@ -242,23 +290,19 @@ export default function UPIQRCode({
               marginTop: 12,
             }}
           >
+            {/* COPY UPI ID */}
             <button
               type="button"
               className="small-button"
               onClick={() =>
-                copyText(
-                  cleanUpiId,
-                  "upi"
-                )
+                copyText(cleanUpiId, "upi")
               }
               style={{
                 flex: "1 1 130px",
               }}
             >
               {copied === "upi" ? (
-                <CheckCircle2
-                  size={16}
-                />
+                <CheckCircle2 size={16} />
               ) : (
                 <Copy size={16} />
               )}
@@ -268,23 +312,19 @@ export default function UPIQRCode({
                 : "Copy UPI ID"}
             </button>
 
+            {/* COPY PAYMENT LINK */}
             <button
               type="button"
               className="small-button"
               onClick={() =>
-                copyText(
-                  upiUrl,
-                  "link"
-                )
+                copyText(upiUrl, "link")
               }
               style={{
                 flex: "1 1 130px",
               }}
             >
               {copied === "link" ? (
-                <CheckCircle2
-                  size={16}
-                />
+                <CheckCircle2 size={16} />
               ) : (
                 <Link2 size={16} />
               )}
@@ -295,6 +335,45 @@ export default function UPIQRCode({
             </button>
           </div>
 
+          {/* CLIPBOARD ERROR */}
+          {copyError && (
+            <div
+              className="validation-message"
+              role="alert"
+              style={{
+                marginTop: 12,
+                overflowWrap: "anywhere",
+              }}
+            >
+              <p>
+                <AlertTriangle size={16} />
+                {" "}
+                {copyError}
+              </p>
+
+              <label>
+                Payment link
+
+                <textarea
+                  readOnly
+                  value={upiUrl}
+                  onFocus={(event) =>
+                    event.target.select()
+                  }
+                  rows={3}
+                  style={{
+                    display: "block",
+                    width: "100%",
+                    boxSizing: "border-box",
+                    marginTop: 8,
+                    padding: 8,
+                  }}
+                />
+              </label>
+            </div>
+          )}
+
+          {/* PAYMENT SAFETY WARNING */}
           <p
             style={{
               display: "flex",
@@ -307,15 +386,14 @@ export default function UPIQRCode({
           >
             <ShieldCheck
               size={17}
-              style={{
-                flexShrink: 0,
-              }}
+              style={{ flexShrink: 0 }}
             />
 
-            Check the recipient's UPI
-            identity and amount in your
-            payment app before approving
-            the transaction.
+            Check the recipient's UPI identity
+            and amount in your payment app before
+            approving the transaction. Do not pay
+            again if you have already completed
+            this transfer.
           </p>
         </>
       ) : (
@@ -326,12 +404,13 @@ export default function UPIQRCode({
             opacity: 0.8,
           }}
         >
-          Enter the recipient's valid
-          UPI ID to generate a QR code
-          and payment link.
+          {!validAmount
+            ? "A valid payment amount is required."
+            : "Enter the recipient's valid UPI ID to generate a QR code and payment link."}
         </p>
       )}
 
+      {/* PAYMENT DISCLAIMER */}
       <p
         className="summary-note"
         style={{
@@ -340,14 +419,13 @@ export default function UPIQRCode({
           marginTop: 14,
         }}
       >
-        SplitMate does not initiate,
-        process, or verify transactions.
-        Payment confirmation must be
-        completed manually after the
-        recipient receives the money.
-        The Pay via UPI button works
-        only on devices and browsers
-        that support UPI payment links.
+        SplitMate generates payment requests but
+        does not process or verify transactions.
+        Payment confirmation must be completed
+        manually after the recipient receives
+        the money. The Pay via UPI button works
+        only on devices and browsers that support
+        UPI payment links.
       </p>
     </div>
   );
