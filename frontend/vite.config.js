@@ -8,7 +8,7 @@ export default defineConfig({
     react(),
 
     VitePWA({
-      registerType: "autoUpdate",
+      registerType: "prompt",
 
       includeAssets: [
         "favicon.ico",
@@ -55,11 +55,12 @@ export default defineConfig({
         ],
       },
 
-      workbox: {
-        globPatterns: [
-          "**/*.{js,css,html,ico,png,svg,woff2}",
-        ],
+workbox: {
+  maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
 
+  globPatterns: [
+    "**/*.{js,css,html,ico,png,svg,woff2}",
+  ],
         navigateFallback: "/index.html",
 
         navigateFallbackDenylist: [
