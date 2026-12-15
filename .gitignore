@@ -47,3 +47,6 @@ backend/staticfiles/
 
 # Local development backups
 frontend/receiptParser.backup.js
+
+# Local OCR testing page
+frontend/test-offline-ocr.html
