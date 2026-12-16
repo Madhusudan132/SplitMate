@@ -6432,3 +6432,9 @@ a {
     padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
   }
 }
+
+/* Preserve existing desktop layout */
+.neo-title-last-line {
+  display: contents;
+}
+

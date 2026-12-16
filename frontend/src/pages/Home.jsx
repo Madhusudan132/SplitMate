@@ -53,16 +53,11 @@ export default function Home() {
             THE FUN WAY TO SPLIT
           </div>
 
-          <h1 className="neo-hero-title">
-            SPLIT BILLS
-            <br />
-            FAIR &amp; FAST
-            <span className="neo-title-burst">
-              <i />
-              <i />
-              <i />
-            </span>
-          </h1>
+<h1 className="neo-hero-title">
+  SPLIT BILLS
+  <br />
+  FAIR &amp; FAST
+</h1>
 
           <p className="neo-hero-description">
             The smart way to split restaurant bills
