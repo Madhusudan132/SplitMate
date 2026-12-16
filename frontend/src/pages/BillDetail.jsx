@@ -1,5 +1,4 @@
-
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import {
@@ -22,7 +21,11 @@ import {
   RefreshCw,
 } from "lucide-react";
 
-import { historyApi } from "../api/history";
+import { historyApi, getGuestToken } from "../api/history";
+import { BILL_SYNC_EVENT } from "../services/billSync";
+import {
+  GUEST_STORAGE_KEY, assertGuest, getHistoryBill, mutateHistoryBill,
+} from "../services/billHistoryService";
 import UPIQRCode from "../components/UPIQRCode";
 import SavedReceipt from "./SavedReceipt";
 
@@ -69,7 +72,13 @@ export default function BillDetail() {
 
   const [online, setOnline] = useState(() => navigator.onLine);
   const [retry, setRetry] = useState(0);
-  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const [needsRefresh, setNeedsRefresh] = useState(true);
+  const [syncStatus, setSyncStatus] = useState("synced");
+  const [loadedRoute, setLoadedRoute] = useState(null);
+  const guestRef = useRef(null);
+  const writeRef = useRef(false);
+  const routeRef = useRef(id);
+  routeRef.current = id;
   const [bill, setBill] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -94,17 +103,33 @@ export default function BillDetail() {
     }
     window.addEventListener("online", syncConnection);
     window.addEventListener("offline", syncConnection);
+    function guestChanged(event) {
+      if (event.key === GUEST_STORAGE_KEY || event.key === null) window.location.reload();
+    }
+    window.addEventListener("storage", guestChanged);
     syncConnection();
     return () => {
+      window.removeEventListener("storage", guestChanged);
       window.removeEventListener("online", syncConnection);
       window.removeEventListener("offline", syncConnection);
     };
   }, []);
 
-  const writesDisabled = saving || !online || needsRefresh;
+  const writesDisabled = saving || !online || needsRefresh || syncStatus !== "synced" || loadedRoute !== id;
+
+  // Pending local bills can become server-backed while the detail page is open.
+  // Do not discard drafts or refresh editable bills on unrelated sync events.
+  useEffect(() => {
+    if (syncStatus === "synced") return;
+    function onSync() {
+      if (!writeRef.current) setRetry((value) => value + 1);
+    }
+    window.addEventListener(BILL_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(BILL_SYNC_EVENT, onSync);
+  }, [syncStatus]);
 
   function refreshBill() {
-    if (!navigator.onLine || saving) return;
+    if (!navigator.onLine || saving || writeRef.current) return;
     if ((upiDirty || editingTitle) && !window.confirm(
       "Refreshing discards unsaved changes. Continue?"
     )) return;
@@ -112,8 +137,10 @@ export default function BillDetail() {
   }
 
   function canWrite() {
-    if (!bill || saving) return false;
-    if (!navigator.onLine || needsRefresh) {
+    if (!bill || saving || writeRef.current || loadedRoute !== id) return false;
+    try { assertGuest(guestRef.current); }
+    catch (error) { setError(error.message); setNeedsRefresh(true); return false; }
+    if (!navigator.onLine || needsRefresh || syncStatus !== "synced") {
       setError("Reconnect and refresh this bill before making changes.");
       return false;
     }
@@ -129,6 +156,7 @@ export default function BillDetail() {
 
     async function loadBill() {
       setLoading(true);
+      setNeedsRefresh(true);
       setError("");
       setMessage("");
       setBill(null);
@@ -137,19 +165,28 @@ export default function BillDetail() {
       setUpiDirty(false);
 
       try {
-        const result = await historyApi.get(id);
+        const guestToken = getGuestToken();
+        const loaded = await getHistoryBill(id, guestToken);
+        const result = loaded.bill;
         if (!result || !Array.isArray(result.friends) || !Array.isArray(result.transfers) || !result.payments) {
           throw new Error("The server returned invalid bill details.");
         }
 
         if (!active) return;
 
+        assertGuest(guestToken);
+        guestRef.current = guestToken;
+        setLoadedRoute(id);
         setBill(result);
-        setNeedsRefresh(!navigator.onLine);
+        setSyncStatus(loaded.syncStatus);
+        setNeedsRefresh(loaded.readOnly || !navigator.onLine);
+        if (loaded.warning) setError(loaded.warning);
         setNewTitle(result.title);
         setUpiIds(result.upiIds ?? {});
       } catch (err) {
         if (active) {
+          setLoadedRoute(id);
+          setSyncStatus("synced");
           setError(
             err.message || "Failed to load bill."
           );
@@ -179,7 +216,7 @@ export default function BillDetail() {
   }
 
   function toggleQRCode(index) {
-    if (!online || needsRefresh || !navigator.onLine || getPaymentStatus(bill?.transfers[index]) !== "pending") return;
+    if (writesDisabled || !navigator.onLine || getPaymentStatus(bill?.transfers[index]) !== "pending") return;
     setExpandedQRs((current) => ({
       ...current,
       [index]: !current[index],
@@ -211,17 +248,19 @@ export default function BillDetail() {
       cleaned[friend.id] = value;
     }
 
+    writeRef.current = true;
+    const guestToken = guestRef.current;
     setSaving(true);
     setError("");
     setMessage("");
 
     try {
-      const updated =
-        await historyApi.updateUpiIds(
-          bill.id,
-          cleaned
-        );
-
+      const { bill: updated, cached } = await mutateHistoryBill(
+        guestToken, () => historyApi.updateUpiIds(bill.id, cleaned)
+      );
+      if (routeRef.current !== id) return;
+      assertGuest(guestToken);
+      if (!cached) setError("Changes saved on the server, but the offline cache could not be updated.");
       setBill(updated);
       setUpiIds(updated.upiIds ?? {});
       setUpiDirty(false);
@@ -230,12 +269,14 @@ export default function BillDetail() {
         "Recipient UPI IDs saved successfully."
       );
     } catch (err) {
+      if (routeRef.current !== id) return;
       setNeedsRefresh(true);
       setExpandedQRs({});
       setError(
         err.message || "Could not save UPI IDs."
       );
     } finally {
+      writeRef.current = false;
       setSaving(false);
     }
   }
@@ -257,16 +298,19 @@ export default function BillDetail() {
       return;
     }
 
+    writeRef.current = true;
+    const guestToken = guestRef.current;
     setSaving(true);
     setError("");
     setMessage("");
 
     try {
-      const updated = await historyApi.rename(
-        bill.id,
-        title
+      const { bill: updated, cached } = await mutateHistoryBill(
+        guestToken, () => historyApi.rename(bill.id, title)
       );
-
+      if (routeRef.current !== id) return;
+      assertGuest(guestToken);
+      if (!cached) setError("Changes saved on the server, but the offline cache could not be updated.");
       setBill(updated);
       setNewTitle(updated.title);
       setEditingTitle(false);
@@ -275,12 +319,14 @@ export default function BillDetail() {
         "Bill name updated successfully."
       );
     } catch (err) {
+      if (routeRef.current !== id) return;
       setNeedsRefresh(true);
       setExpandedQRs({});
       setError(
         err.message || "Could not rename bill."
       );
     } finally {
+      writeRef.current = false;
       setSaving(false);
     }
   }
@@ -338,18 +384,19 @@ export default function BillDetail() {
       return;
     }
     setExpandedQRs({});
+    writeRef.current = true;
+    const guestToken = guestRef.current;
     setSaving(true);
     setError("");
     setMessage("");
 
     try {
-      const updated =
-        await historyApi.updatePayment(
-          bill.id,
-          index,
-          nextStatus
-        );
-
+      const { bill: updated, cached } = await mutateHistoryBill(
+        guestToken, () => historyApi.updatePayment(bill.id, index, nextStatus)
+      );
+      if (routeRef.current !== id) return;
+      assertGuest(guestToken);
+      if (!cached) setError("Changes saved on the server, but the offline cache could not be updated.");
       setBill(updated);
 
       if (nextStatus === "awaiting") {
@@ -368,17 +415,19 @@ export default function BillDetail() {
         );
       }
     } catch (err) {
+      if (routeRef.current !== id) return;
       setNeedsRefresh(true);
       setExpandedQRs({});
       setError(
         err.message || "Could not update payment."
       );
     } finally {
+      writeRef.current = false;
       setSaving(false);
     }
   }
 
-  if (loading) {
+  if (loading || loadedRoute !== id) {
     return (
       <div className="split-page history-page neo-detail-page">
         <section className="panel neo-detail-overview">
@@ -401,7 +450,7 @@ export default function BillDetail() {
             Bill Unavailable
           </h2>
 
-          <p>{!online ? "You're offline. Reconnect to load this bill." : error || "Bill not found."}</p>
+          <p>{error || "Bill not found."}</p>
           <button type="button" className="small-button" disabled={!online || saving} onClick={refreshBill}>
             <RefreshCw size={17} /> Try Again
           </button>
@@ -571,10 +620,16 @@ export default function BillDetail() {
         </span>
       </div>
 
-      {(!online || needsRefresh) && (
+      {(!online || needsRefresh || syncStatus !== "synced") && (
         <p className="validation-message" role="status">
           <WifiOff size={17} />
-          {!online ? "You're offline. Showing last loaded details. Payment actions are unavailable." : "Refresh this bill to verify the latest payment status before making changes."}
+          {syncStatus === "failed"
+            ? "Saved on this device. Synchronization needs attention. Payment actions are unavailable."
+            : syncStatus !== "synced"
+              ? "Saved on this device. Waiting to synchronize. Payment actions are unavailable."
+              : !online
+                ? "You're offline. Showing saved details. Payment actions are unavailable."
+                : "Refresh this bill to verify the latest payment status before making changes."}
         </p>
       )}
       <button type="button" className="small-button" disabled={!online || saving} onClick={refreshBill}>
@@ -736,7 +791,7 @@ export default function BillDetail() {
                       </div>
 
                       {/* UPI QR */}
-                      {status === "pending" && online && !needsRefresh && <div className="neo-detail-qr-section">
+                      {status === "pending" && !writesDisabled && <div className="neo-detail-qr-section">
                         <button
                           type="button"
                           className="small-button neo-detail-qr-button"

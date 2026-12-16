@@ -1,6 +1,5 @@
-
-import { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import BillProgress from "../components/BillProgress";
 
 import {
@@ -17,7 +16,9 @@ import {
   QrCode,
 } from "lucide-react";
 
-import { historyApi } from "../api/history";
+import {
+  saveBillOfflineFirst,
+} from "../services/billSync";
 import UPIQRCode from "../components/UPIQRCode";
 
 const STORAGE_KEY = "splitmate_settlement";
@@ -290,7 +291,6 @@ function loadTracking(data) {
 }
 
 export default function Settlement() {
-  const navigate = useNavigate();
 
   const [data, setData] = useState(loadSettlement);
 
@@ -306,6 +306,9 @@ export default function Settlement() {
 
   const [online, setOnline] = useState(() => navigator.onLine);
   const [savingBill, setSavingBill] = useState(false);
+  const savingBillRef = useRef(false);
+  const clientIdRef = useRef(null);
+  const [savedLocally, setSavedLocally] = useState(false);
 
   useEffect(() => {
     const syncConnectivity = () => setOnline(navigator.onLine);
@@ -417,6 +420,7 @@ export default function Settlement() {
   }, [data, tracking]);
 
   function reload() {
+    if (savingBillRef.current || savedLocally) return;
     const latest = loadSettlement();
 
     setData(latest);
@@ -427,6 +431,7 @@ export default function Settlement() {
   }
 
   function updatePayment(id, value) {
+    if (savingBillRef.current || savedLocally) return;
     if (payments[id] === value) return;
     if (transfers.some((transfer) => getStatus(transfer) !== "pending")) {
       if (!window.confirm("Changing restaurant payments resets all payment tracking. Only continue after checking payments already sent or received.")) return;
@@ -447,6 +452,7 @@ export default function Settlement() {
   }
 
   function updateUpiId(friendId, value) {
+    if (savingBillRef.current || savedLocally) return;
     if (transfers.some((transfer) => transfer.toId === friendId && getStatus(transfer) !== "pending")) return;
     setTracking((current) => ({
       ...current,
@@ -460,6 +466,7 @@ export default function Settlement() {
   }
 
   function toggleQRCode(transfer) {
+    if (savingBillRef.current || savedLocally) return;
     if (getStatus(transfer) !== "pending") return;
     const key = transferKey(transfer);
 
@@ -471,6 +478,7 @@ export default function Settlement() {
 
   // Pending -> Awaiting -> Confirmed.
   function setTransferStatus(transfer, nextStatus) {
+    if (savingBillRef.current || savedLocally) return;
     if (!STATUSES.includes(nextStatus)) {
       return;
     }
@@ -522,18 +530,9 @@ export default function Settlement() {
     setSaveError("");
   }
 
-  // Save the settlement to Django history.
+  // Save the settlement locally before synchronization.
   async function saveBillToHistory() {
-    if (
-      !paymentMatches ||
-      !data ||
-      savingBill
-    ) {
-      return;
-    }
-
-    if (!navigator.onLine) {
-      setOnline(false);
+    if (!paymentMatches || !data || savingBillRef.current || savedLocally) {
       return;
     }
 
@@ -551,6 +550,7 @@ export default function Settlement() {
       return;
     }
 
+    savingBillRef.current = true;
     setSavingBill(true);
     setSaveError("");
 
@@ -583,7 +583,7 @@ export default function Settlement() {
 
         if (
           upiId &&
-          !upiPattern.test(upiId)
+          (upiId.length > 120 || !upiPattern.test(upiId))
         ) {
           throw new Error(
             `Invalid UPI ID for ${friend.name}.`
@@ -595,7 +595,12 @@ export default function Settlement() {
         }
       }
 
+      if (!clientIdRef.current) {
+        clientIdRef.current = crypto.randomUUID();
+      }
+
       const payload = {
+        clientId: clientIdRef.current,
         title,
         grandTotal: data.grandTotal,
 
@@ -619,23 +624,13 @@ export default function Settlement() {
         upiIds: cleanedUpiIds,
       };
 
-      if (!navigator.onLine) {
-        setOnline(false);
-        return;
-      }
-
-      const saved = await historyApi.create(payload);
-
-      navigate(`/history/${saved.id}`);
+      await saveBillOfflineFirst(payload);
+      setSavedLocally(true);
+      setExpandedQRs({});
     } catch (error) {
-      if (!navigator.onLine || error instanceof TypeError) {
-        setSaveError(
-          "Could not confirm whether the bill was saved. Check Bill History after reconnecting before retrying to avoid duplicate entries."
-        );
-      } else {
-        setSaveError(error.message || "Unable to save bill.");
-      }
+      setSaveError(error.message || "Unable to save bill on this device.");
     } finally {
+      savingBillRef.current = false;
       setSavingBill(false);
     }
   }
@@ -831,6 +826,7 @@ export default function Settlement() {
 
                         <input
                           type="number"
+                          disabled={savingBill || savedLocally}
                           min="0"
                           step="0.01"
                           value={
@@ -955,6 +951,7 @@ export default function Settlement() {
                             <button
                               type="button"
                               className="small-button"
+                              disabled={savingBill || savedLocally}
                               onClick={() =>
                                 toggleQRCode(
                                   transfer
@@ -984,7 +981,7 @@ export default function Settlement() {
                                     transfer.toId
                                   ] || ""
                                 }
-                                readOnly={transfers.some((t) => t.toId === transfer.toId && getStatus(t) !== "pending")}
+                                readOnly={savingBill || savedLocally || transfers.some((t) => t.toId === transfer.toId && getStatus(t) !== "pending")}
                                 onUpiIdChange={(
                                   value
                                 ) =>
@@ -1034,6 +1031,7 @@ export default function Settlement() {
                               <button
                                 type="button"
                                 className="small-button"
+                                disabled={savingBill || savedLocally}
                                 onClick={() =>
                                   setTransferStatus(
                                     transfer,
@@ -1049,6 +1047,7 @@ export default function Settlement() {
                               <button
                                 type="button"
                                 className="small-button"
+                                disabled={savingBill || savedLocally}
                                 onClick={() =>
                                   setTransferStatus(
                                     transfer,
@@ -1067,6 +1066,7 @@ export default function Settlement() {
                               <button
                                 type="button"
                                 className="small-button"
+                                disabled={savingBill || savedLocally}
                                 onClick={() =>
                                   setTransferStatus(
                                     transfer,
@@ -1152,8 +1152,8 @@ export default function Settlement() {
                   <p>
                     Save this settlement and
                     its UPI recipient details
-                    to your online history so you can
-                    reopen it later.
+                    on this device and synchronize it when
+                    the server is available.
                   </p>
 
                   <label htmlFor="splitmate-bill-title">
@@ -1166,6 +1166,7 @@ export default function Settlement() {
                     maxLength={120}
                     placeholder="e.g. Saturday Dinner"
                     value={billTitle}
+                    disabled={savingBill || savedLocally}
                     onChange={(event) => {
                       setBillTitle(
                         event.target.value
@@ -1178,23 +1179,33 @@ export default function Settlement() {
                   <button
                     type="button"
                     className="small-button"
-                    disabled={savingBill || !online}
+                    disabled={savingBill || savedLocally}
                     onClick={saveBillToHistory}
                   >
                     <Save size={18} />
 
                     {savingBill
                       ? "Saving..."
-                      : !online
-                        ? "Save unavailable offline"
-                        : "Save Bill to History"}
+                      : savedLocally
+                        ? "Bill Saved"
+                        : !online
+                          ? "Save Bill Offline"
+                          : "Save Bill to History"}
                   </button>
 
-                  {!online && (
+                  {!online && !savedLocally && (
                     <p className="validation-message" role="status">
                       <AlertTriangle size={17} />
-                      You're offline. Reconnect to save your bill to history.
-                      You can continue calculating and tracking settlements locally.
+                      You're offline. Your bill will be saved on this device
+                      and synchronization will be attempted when you reconnect.
+                    </p>
+                  )}
+
+                  {savedLocally && (
+                    <p className="review-match" role="status">
+                      <CheckCircle2 size={18} />
+                      Bill saved on this device. Changes to this saved bill
+                      must be made through Bill History once available.
                     </p>
                   )}
 
@@ -1251,6 +1262,7 @@ export default function Settlement() {
             <button
               type="button"
               className="small-button"
+              disabled={savingBill || savedLocally}
               onClick={reload}
             >
               <RefreshCw size={17} />

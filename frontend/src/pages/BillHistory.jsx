@@ -1,5 +1,4 @@
-
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import {
@@ -19,7 +18,11 @@ import {
   WifiOff,
 } from "lucide-react";
 
-import { historyApi } from "../api/history";
+import { getGuestToken } from "../api/history";
+import { BILL_SYNC_EVENT } from "../services/billSync";
+import {
+  GUEST_STORAGE_KEY, assertGuest, readLocalHistory, refreshHistory, deleteHistoryBill,
+} from "../services/billHistoryService";
 
 // ==========================================
 // HELPERS
@@ -59,6 +62,12 @@ export default function BillHistory() {
   const [isOffline, setIsOffline] = useState(() => !navigator.onLine);
   const [hasLoaded, setHasLoaded] = useState(false);
   const busyRef = useRef(false);
+  const queuedRef = useRef(null);
+  const blockedRef = useRef(false);
+  const guestRef = useRef(null);
+  const activeRef = useRef(false);
+  const [fresh, setFresh] = useState(false);
+  const [complete, setComplete] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState(false);
@@ -72,90 +81,135 @@ export default function BillHistory() {
   // LOAD SAVED BILLS
   // ==========================================
 
-  async function loadBills() {
-    if (busyRef.current) return;
-    if (!navigator.onLine) {
-      setLoading(false);
-      setLoadError(true);
-      setError("Connect to the internet to access your saved bills.");
+  const loadBills = useCallback(async (localOnly = false) => {
+    if (busyRef.current) {
+      if (!localOnly || queuedRef.current !== "remote") queuedRef.current = localOnly ? "local" : "remote";
       return;
     }
     busyRef.current = true;
-    setLoading(true);
-    setError("");
-    setLoadError(false);
-
+    if (!localOnly) {
+      setLoading(true);
+      setFresh(false);
+      setLoadError(false);
+      setError("");
+    }
+    let hasCache = false;
     try {
-      const result = await historyApi.list();
-
-      if (!Array.isArray(result?.bills)) {
-        throw new Error("The server returned an invalid bill list.");
+      const guestToken = getGuestToken();
+      guestRef.current = guestToken;
+      try {
+        if (blockedRef.current) throw new Error("History access denied.");
+        const local = await readLocalHistory(guestToken);
+        if (!activeRef.current) return;
+        assertGuest(guestToken);
+        hasCache = local.complete || local.bills.length > 0;
+        if (hasCache || !localOnly) {
+          setBills(local.bills);
+          setHasLoaded(hasCache);
+          setComplete(local.complete);
+        }
+        if (hasCache) setLoading(false);
+      } catch {
+        assertGuest(guestToken);
       }
+      if (localOnly || !navigator.onLine) {
+        if (!localOnly && !hasCache) {
+          setLoadError(true);
+          setError("No offline history is available yet.");
+        }
+        return;
+      }
+
+      const result = await refreshHistory(guestToken);
+      if (!activeRef.current) return;
+      assertGuest(guestToken);
+      blockedRef.current = false;
       setBills(result.bills);
       setHasLoaded(true);
+      setComplete(result.fresh);
+      setFresh(result.fresh && navigator.onLine);
+      setError(result.warning || "");
+      setLoadError(!result.fresh);
     } catch (err) {
+      if (!activeRef.current) return;
+      setFresh(false);
       setLoadError(true);
-
-      setError(
-        err.message || "Unable to load bill history."
-      );
+      if ([401, 403, 404].includes(err?.status)) {
+        blockedRef.current = true;
+        setBills([]);
+        setHasLoaded(false);
+      }
+      setError(err.message || "Unable to load bill history.");
     } finally {
       busyRef.current = false;
-      setLoading(false);
+      if (activeRef.current) {
+        setLoading(false);
+        if (queuedRef.current) {
+          const mode = queuedRef.current;
+          queuedRef.current = null;
+          void loadBills(mode === "local");
+        }
+      }
     }
-  }
+  }, []);
 
   useEffect(() => {
+    activeRef.current = true;
     function updateConnection() {
       setIsOffline(!navigator.onLine);
+      if (!navigator.onLine) setFresh(false);
+      void loadBills();
+    }
+    function updateLocalHistory() {
+      void loadBills(true);
+    }
+    function guestChanged(event) {
+      if (event.key === GUEST_STORAGE_KEY || event.key === null) {
+        // Prevent old guest data remaining on screen after another tab changes sessions.
+        window.location.reload();
+      }
     }
     window.addEventListener("online", updateConnection);
     window.addEventListener("offline", updateConnection);
-    updateConnection();
-    loadBills();
+    window.addEventListener(BILL_SYNC_EVENT, updateLocalHistory);
+    window.addEventListener("storage", guestChanged);
+    void loadBills();
     return () => {
+      activeRef.current = false;
       window.removeEventListener("online", updateConnection);
       window.removeEventListener("offline", updateConnection);
+      window.removeEventListener(BILL_SYNC_EVENT, updateLocalHistory);
+      window.removeEventListener("storage", guestChanged);
     };
-  }, []);
-
-  // ==========================================
-  // DELETE SAVED BILL
-  // ==========================================
+  }, [loadBills]);
 
   async function deleteBill(bill) {
-    if (busyRef.current) return;
-    if (!navigator.onLine) {
-      setError("Reconnect to the internet before deleting a bill.");
+    if (busyRef.current || !fresh || !navigator.onLine || bill.syncStatus !== "synced") {
+      setError("Refresh online and wait for synchronization before deleting a bill.");
       return;
     }
-    const confirmed = window.confirm(
-      `Delete "${bill.title}" permanently?\n\nThis action cannot be undone.`
-    );
-
-    if (!confirmed) return;
-    if (!navigator.onLine) {
-      setError("Reconnect to the internet before deleting a bill.");
-      return;
-    }
+    if (!window.confirm(`Delete "${bill.title}" permanently?\n\nThis action cannot be undone.`)) return;
     busyRef.current = true;
-
     setDeleting(bill.id);
     setError("");
-
     try {
-      await historyApi.delete(bill.id);
-
-      setBills((current) =>
-        current.filter((item) => item.id !== bill.id)
-      );
+      assertGuest(guestRef.current);
+      const result = await deleteHistoryBill(bill, guestRef.current);
+      setBills((current) => current.filter((item) => item.id !== bill.id));
+      if (!result.cacheCleared) {
+        setError("Bill deleted on the server. Offline cache cleanup failed; refresh online before going offline.");
+      }
     } catch (err) {
-      setError(
-        err.message || "Unable to delete bill."
-      );
+      setFresh(false);
+      setError(err.message || "Unable to delete bill.");
     } finally {
       busyRef.current = false;
       setDeleting(null);
+      if (queuedRef.current) {
+        queuedRef.current = null;
+        // A fresh server read is safer after deletion than displaying stale cached rows.
+        void loadBills();
+      }
     }
   }
 
@@ -294,7 +348,7 @@ export default function BillHistory() {
           STATISTICS
       ====================================== */}
 
-      {!loading && !showLoadFailure && (
+      {(!loading || hasLoaded) && !showLoadFailure && (
         <div className="history-stats neo-history-stats">
 
           <div className="history-stat neo-stat-purple">
@@ -353,8 +407,8 @@ export default function BillHistory() {
           <button
             type="button"
             className="small-button neo-history-refresh"
-            onClick={loadBills}
-            disabled={loading || isOffline || deleting !== null}
+            onClick={() => loadBills()}
+            disabled={loading || deleting !== null}
           >
             <RefreshCw
               size={17}
@@ -375,16 +429,21 @@ export default function BillHistory() {
           <div className="validation-message" role="status">
             <WifiOff size={22} />
             <p>{hasLoaded
-              ? "You're offline. Showing previously loaded bills. Reconnect and refresh for the latest information."
-              : "You're offline. Reconnect to load your saved bills."}</p>
+              ? "You're offline. Showing bills saved on this device. Payment information may be out of date."
+              : "You're offline. No bill history has been saved on this device yet."}</p>
           </div>
         )}
-        {!isOffline && hasLoaded && loadError && (
+        {!isOffline && hasLoaded && (loadError || !fresh) && (
           <p className="validation-message" role="status">
             Showing previously loaded bills. Refresh to get the latest information.
           </p>
         )}
-        {error && !isOffline && (
+        {hasLoaded && !complete && (
+          <p className="validation-message" role="status">
+            Showing locally available bills. Connect and refresh to load the full server history.
+          </p>
+        )}
+        {error && (
           <div
             className="validation-message"
             role="alert"
@@ -404,8 +463,8 @@ export default function BillHistory() {
               <button
                 type="button"
                 className="small-button"
-                onClick={loadBills}
-                disabled={loading || isOffline || deleting !== null}
+                onClick={() => loadBills()}
+                disabled={loading || deleting !== null}
                 style={{
                   marginTop: "12px",
                 }}
@@ -421,7 +480,7 @@ export default function BillHistory() {
             LOADING STATE
         ====================================== */}
 
-        {loading ? (
+        {loading && !hasLoaded ? (
           <div className="history-loading">
             <RefreshCw
               size={25}
@@ -447,15 +506,15 @@ export default function BillHistory() {
 
             <p>
               {isOffline
-                ? "Connect to the internet to access your saved bills."
+                ? "Open your bill history online once, or save a new bill offline."
                 : "Please check your connection and try again."}
             </p>
 
             <button
               type="button"
               className="small-button"
-              onClick={loadBills}
-              disabled={isOffline || loading || deleting !== null}
+              onClick={() => loadBills()}
+              disabled={loading || deleting !== null}
             >
               <RefreshCw size={17} />
               Try Again
@@ -729,6 +788,16 @@ export default function BillHistory() {
                           ? "Settled"
                           : "Pending"}
                       </span>
+                      {bill.syncStatus !== "synced" && (
+                        <p className="validation-message" role="status">
+                          {bill.syncStatus === "failed"
+                            ? "Sync needs attention — saved on this device"
+                            : "Saved on device — waiting to sync"}
+                        </p>
+                      )}
+                      {isOffline && !bill.hasLocalDetails && !bill.localRouteId && (
+                        <small>Connect to open bill details.</small>
+                      )}
                     </div>
 
                     <div className="history-bill-actions">
@@ -739,9 +808,9 @@ export default function BillHistory() {
                       <div className="history-action-buttons">
                         <Link
                           className="small-button"
-                          to={`/history/${bill.id}`}
+                          to={`/history/${encodeURIComponent(bill.localRouteId || bill.id)}`}
                         >
-                          View Bill
+                          {bill.localRouteId ? "View Local Bill" : "View Bill"}
                           <ArrowRight size={16} />
                         </Link>
 
@@ -749,7 +818,7 @@ export default function BillHistory() {
                           type="button"
                           className="history-delete"
                           disabled={
-                            isOffline || loading || deleting !== null
+                            isOffline || !fresh || bill.syncStatus !== "synced" || loading || deleting !== null
                           }
                           onClick={() =>
                             deleteBill(bill)

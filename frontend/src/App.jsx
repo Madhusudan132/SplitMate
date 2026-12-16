@@ -1,7 +1,7 @@
 
 import { useEffect, useState } from "react";
 import { Routes, Route } from "react-router-dom";
-
+import { startBillSync } from "./services/billSync";
 import Navbar from "./components/Navbar";
 import PWAControls from "./components/PWAControls";
 
@@ -31,6 +31,11 @@ function App() {
       theme
     );
   }, [theme]);
+
+    // Automatic bill synchronization.
+  useEffect(() => {
+    return startBillSync();
+  }, []);
 
   const toggleTheme = () => {
     setTheme((current) =>
