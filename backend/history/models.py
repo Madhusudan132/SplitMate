@@ -25,6 +25,19 @@ class SavedBill(models.Model):
         editable=False,
     )
 
+    client_id = models.UUIDField(
+        null=True,
+        blank=True,
+        editable=False,
+    )
+
+    creation_hash = models.CharField(
+    max_length=64,
+    blank=True,
+    default="",
+    editable=False,
+    )
+
     guest = models.ForeignKey(
         Guest,
         on_delete=models.CASCADE,
@@ -80,6 +93,13 @@ class SavedBill(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=["guest", "client_id"],
+                name="unique_guest_bill_client_id",
+        ),
+    ]
 
     @property
     def is_settled(self):

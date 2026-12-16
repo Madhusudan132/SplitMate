@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import uuid
 
 from django.db import transaction
 from django.http import JsonResponse
@@ -578,6 +579,11 @@ def serialize_bill(bill, detail=False):
 
     result = {
         "id": str(bill.id),
+        "clientId": (
+        str(bill.client_id)
+        if bill.client_id
+        else None
+        ),
         "title": bill.title,
         "grandTotal": bill.grand_total,
         "friendCount": len(bill.friends),
@@ -611,17 +617,11 @@ def serialize_bill(bill, detail=False):
     return result
 
 
-# ==========================================
-# BILL COLLECTION: GET / POST
-# ==========================================
 
 @csrf_exempt
 def bill_collection(request):
 
-    if request.method not in (
-        "GET",
-        "POST",
-    ):
+    if request.method not in ("GET", "POST"):
         return error(
             "Method not allowed.",
             405,
@@ -641,9 +641,7 @@ def bill_collection(request):
                 "",
             )
 
-            if TOKEN_PATTERN.fullmatch(
-                token
-            ):
+            if TOKEN_PATTERN.fullmatch(token):
                 return JsonResponse({
                     "bills": []
                 })
@@ -653,9 +651,9 @@ def bill_collection(request):
             401,
         )
 
-    # --------------------------------------
-    # GET ALL BILLS
-    # --------------------------------------
+    # ======================================
+    # GET ALL SAVED BILLS
+    # ======================================
 
     if request.method == "GET":
 
@@ -670,37 +668,110 @@ def bill_collection(request):
             ]
         })
 
-    # --------------------------------------
+    # ======================================
     # CREATE NEW BILL
-    # --------------------------------------
+    # ======================================
 
     payload = read_json(request)
 
     if payload is None:
-        return error(
-            "Invalid JSON."
-        )
+        return error("Invalid JSON.")
 
-    cleaned, validation_error = (
-        validate_bill(payload)
+    # Validate optional client identifier.
+
+    client_id = None
+
+    if "clientId" in payload:
+
+        raw_client_id = payload["clientId"]
+
+        if not isinstance(raw_client_id, str):
+            return error("Invalid clientId.")
+
+        try:
+            client_id = uuid.UUID(raw_client_id)
+
+        except (ValueError, TypeError):
+            return error("Invalid clientId.")
+
+    # Preserve all existing financial validation.
+
+    cleaned, validation_error = validate_bill(
+        payload
     )
 
     if validation_error:
-        return error(
-            validation_error
+        return error(validation_error)
+
+    # ======================================
+    # LEGACY CLIENT SUPPORT
+    # ======================================
+
+    if client_id is None:
+
+        bill = SavedBill.objects.create(
+            guest=guest,
+            **cleaned,
         )
 
-    bill = SavedBill.objects.create(
-        guest=guest,
-        **cleaned,
+        return JsonResponse(
+            serialize_bill(
+                bill,
+                detail=True,
+            ),
+            status=201,
+        )
+
+    # ======================================
+    # ORIGINAL PAYLOAD FINGERPRINT
+    # ======================================
+
+    canonical_payload = json.dumps(
+        cleaned,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
     )
 
-    return JsonResponse(
-        serialize_bill(
+    creation_hash = hashlib.sha256(
+        canonical_payload.encode("utf-8")
+    ).hexdigest()
+
+    # ======================================
+    # IDEMPOTENT BILL CREATION
+    # ======================================
+
+    with transaction.atomic():
+
+        bill, created = (
+            SavedBill.objects.get_or_create(
+                guest=guest,
+                client_id=client_id,
+                defaults={
+                    **cleaned,
+                    "creation_hash": creation_hash,
+                },
+            )
+        )
+
+        if not created:
+
+            if bill.creation_hash != creation_hash:
+
+                return error(
+                    "This clientId is already associated "
+                    "with different bill data.",
+                    409,
+                )
+
+        result = serialize_bill(
             bill,
             detail=True,
-        ),
-        status=201,
+        )
+
+    return JsonResponse(
+        result,
+        status=201 if created else 200,
     )
 
 
