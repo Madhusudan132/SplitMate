@@ -50,3 +50,5 @@ frontend/receiptParser.backup.js
 
 # Local OCR testing page
 frontend/test-offline-ocr.html
+
+frontend/test-ocr-engines.html
